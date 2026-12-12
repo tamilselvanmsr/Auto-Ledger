@@ -42,6 +42,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
@@ -69,6 +71,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -79,11 +84,22 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.em
@@ -101,8 +117,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.*
+import com.example.utils.UpcomingDoneEntry
+import com.example.utils.UpcomingSchedule
+import com.example.utils.budgetPace
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.LocalAppColors
+import com.example.ui.theme.AppColors
 import com.example.ui.theme.darkAppColors
 import com.example.ui.theme.lightAppColors
 import com.example.ui.theme.forestAppColors
@@ -113,6 +133,7 @@ import com.example.ui.theme.midnightAppColors
 import com.example.ui.theme.oceanAppColors
 import com.example.viewmodel.FinanceViewModel
 import com.example.viewmodel.DisplayMode
+import com.example.viewmodel.ProPlan
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
@@ -138,6 +159,68 @@ enum class AppTab(val label: String, val icon: androidx.compose.ui.graphics.vect
     BUDGETS("Budgets", Icons.Default.Calculate),
     ACCOUNT("Accounts", Icons.Default.AccountBalanceWallet),
     AUTO_SCAN("SMS Scan", Icons.Default.Security)
+}
+
+/**
+ * The first-run guided tour (FinanceViewModel.tourStep), in order: screen by screen from left to
+ * right. Each step's tip (TourTip) sits inside the control it explains; steps whose control is in
+ * a menu, a settings window or a details window open it while they're showing.
+ */
+enum class TourStep(val tab: AppTab, val title: String, val text: String) {
+    WELCOME(AppTab.DASHBOARD, "Welcome to AutoLedger", "Here's a quick tour of the main features, screen by screen."),
+    UPCOMING(
+        AppTab.DASHBOARD, "Upcoming bills & income",
+        "Note bills, subscriptions and expected income here. You get a 9 AM reminder before each one is due, " +
+            "and they never change your balances."
+    ),
+    PERIOD(
+        AppTab.DASHBOARD, "Period",
+        "Use the arrows to move to the previous or next period. The options menu next to it switches between " +
+            "daily, weekly, monthly and longer views."
+    ),
+    DELETE_RECORDS(AppTab.DASHBOARD, "Delete records", "Remove records in bulk from here, for a whole period or a single category."),
+    APP_SETTINGS(AppTab.DASHBOARD, "Theme, style & app lock", "Pick a theme, switch to the flat style, or lock the app with your fingerprint."),
+    BACKUP_RESTORE(
+        AppTab.DASHBOARD, "Backup & restore",
+        "Back up your data to a file and restore it on this or a new phone. Export saves your records as Excel or PDF."
+    ),
+    ANALYSIS_BUDGETED(AppTab.ANALYTICS, "Budgeted only", "Show only the categories you've set a budget for in the breakdown."),
+    ANALYSIS_FLOW(
+        AppTab.ANALYTICS, "Expense flow",
+        "Your spending day by day. Drag across the chart to check any day, or tap a date in the calendar to see its records."
+    ),
+    BUDGETS_BUDGETED(
+        AppTab.BUDGETS, "Budgeted only",
+        "Tap this to count only the categories you've budgeted in your monthly total. Tap it again to include all spending."
+    ),
+    BUDGET_CATEGORY(
+        AppTab.BUDGETS, "Budgeted categories",
+        "Each one shows this month's spending against its budget. Tap a category to open its details."
+    ),
+    BUDGET_DETAILS(
+        AppTab.BUDGETS, "Category details",
+        "The daily breakdown shows your average spend per day so far, the daily target from your budget, and how much " +
+            "you can still spend each day this month."
+    ),
+    ACCOUNT_SETTINGS(AppTab.ACCOUNT, "Account settings", "Amount display, number format and the SMS blocklist live here."),
+    SMS_BLOCKLIST(AppTab.ACCOUNT, "SMS blocklist", "Stop importing SMS from senders or accounts you don't want tracked."),
+    MERCHANT_RULES(
+        AppTab.AUTO_SCAN, "Merchant → Category rules",
+        "File every SMS from a merchant under the category you pick, for expenses or income. Scan Inbox above " +
+            "imports your messages."
+    )
+}
+
+/** A tour step's text, plus the sentences that apply only while the sample data or the first-day Pro is there. */
+private fun tourText(step: TourStep, samplesActive: Boolean, firstDayPro: Boolean): String = when (step) {
+    TourStep.WELCOME -> listOfNotNull(
+        "These are sample records so you can look around; your own data replaces them on your first SMS import."
+            .takeIf { samplesActive },
+        "Pro features are unlocked free for your first day.".takeIf { firstDayPro },
+        step.text
+    ).joinToString(" ")
+    TourStep.MERCHANT_RULES -> if (samplesActive) "${step.text} Your first import replaces the sample data." else step.text
+    else -> step.text
 }
 
 // Pseudo accounts parsing extension helpers
@@ -236,11 +319,11 @@ fun amountDecimalFormat(decimals: Int, indianFormat: Boolean): DecimalFormat {
     return DecimalFormat(if (decimals <= 0) "₹$integerPart" else "₹$integerPart." + "0".repeat(decimals))
 }
 
-/** Same grouping rule as [amountDecimalFormat] but without the ₹ prefix, for call sites
- * that prepend their own currency symbol/sign. Always 2 decimals. */
-fun plainAmountFormat(indianFormat: Boolean): DecimalFormat {
+/** Same grouping rule and decimal places as [amountDecimalFormat] but without the ₹ prefix, for
+ * call sites that prepend their own currency symbol/sign. */
+fun plainAmountFormat(indianFormat: Boolean, decimals: Int): DecimalFormat {
     val integerPart = if (indianFormat) "#,##,##0" else "#,##0"
-    return DecimalFormat("$integerPart.00")
+    return DecimalFormat(if (decimals <= 0) integerPart else "$integerPart." + "0".repeat(decimals))
 }
 
 /** Shrinks a headline amount's font size as the formatted string gets longer, so large
@@ -258,10 +341,10 @@ fun headlineAmountFontSize(formatted: String): TextUnit = when {
 private val AMOUNT_DECIMAL_REGEX = Regex("""\.\d+(?![\d\p{L}%])""")
 
 /** Renders a formatted amount (e.g. "-₹1,00,000.00 extra") with its decimal portion at 0.6x
- * the surrounding size and in a dimmed [decimalColor], so "1,00,000" reads as the prominent
- * figure and ".00" sits smaller and quieter beside it, like most finance apps. Any sign/
- * currency prefix and trailing suffix text keep the full size untouched, and compact values
- * ("₹1.8K") are left as-is — see [AMOUNT_DECIMAL_REGEX]. */
+ * the surrounding size and in [decimalColor], so "1,00,000" reads as the prominent figure and
+ * ".00" sits smaller and quieter beside it, like most finance apps. Any sign/currency prefix
+ * and trailing suffix text keep the full size untouched, and compact values ("₹1.8K") are
+ * left as-is — see [AMOUNT_DECIMAL_REGEX]. */
 fun amountAnnotatedString(formatted: String, decimalScale: Float = 0.6f, decimalColor: Color = Color.Unspecified): AnnotatedString {
     val match = AMOUNT_DECIMAL_REGEX.findAll(formatted).lastOrNull() ?: return AnnotatedString(formatted)
     return buildAnnotatedString {
@@ -273,9 +356,11 @@ fun amountAnnotatedString(formatted: String, decimalScale: Float = 0.6f, decimal
     }
 }
 
-/** Drop-in replacement for `Text(formattedAmount, ...)` that shrinks and dims the decimal
- * portion — see [amountAnnotatedString]. Accepts the same common styling params used across
- * the app's amount displays. */
+/** Drop-in replacement for `Text(formattedAmount, ...)` that shrinks the decimal portion and
+ * draws it in the theme's light grey (the same tertiary color as the Records timestamps) — see
+ * [amountAnnotatedString]. Accepts the same common styling params used across the app's amount
+ * displays; pass [decimalColor] for an amount drawn on a colored background (e.g. a chart
+ * tooltip), where that grey wouldn't read well. */
 @Composable
 fun AmountText(
     text: String,
@@ -286,18 +371,12 @@ fun AmountText(
     lineHeight: TextUnit = TextUnit.Unspecified,
     maxLines: Int = Int.MAX_VALUE,
     overflow: TextOverflow = TextOverflow.Clip,
-    textAlign: TextAlign? = null
+    textAlign: TextAlign? = null,
+    decimalColor: Color = Color.Unspecified
 ) {
-    // Resolved the same way Text() resolves its own color (explicit → text style → content
-    // color), so the dimmed decimals are always a faded version of the figure's actual color.
-    val styleColor = LocalTextStyle.current.color
-    val baseColor = when {
-        color != Color.Unspecified -> color
-        styleColor != Color.Unspecified -> styleColor
-        else -> LocalContentColor.current
-    }
-    val decimalColor = baseColor.copy(alpha = baseColor.alpha * 0.6f)
-    val annotated = remember(text, decimalColor) { amountAnnotatedString(text, decimalColor = decimalColor) }
+    val themeDecimalColor = LocalAppColors.current.textTertiary
+    val resolvedDecimalColor = if (decimalColor != Color.Unspecified) decimalColor else themeDecimalColor
+    val annotated = remember(text, resolvedDecimalColor) { amountAnnotatedString(text, decimalColor = resolvedDecimalColor) }
     Text(
         text = annotated,
         modifier = modifier,
@@ -473,6 +552,9 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handleDeepLinkIntent(intent)
+        // Only a fresh start shows the overdue reminder: no saved state means the app wasn't just
+        // recreated (rotation) or restored after Android reclaimed it in the background.
+        if (savedInstanceState == null) financeViewModel.showOverduePromptOnLaunch()
         enableEdgeToEdge()
         setContent {
             val vm: FinanceViewModel = financeViewModel
@@ -798,15 +880,19 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     val isFlatStyleMain by viewModel.isFlatStyle.collectAsStateWithLifecycle()
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val proExpiresAt by viewModel.proExpiresAt.collectAsStateWithLifecycle()
+    val proPlan by viewModel.proPlan.collectAsStateWithLifecycle()
     var currentTab by remember { mutableStateOf(AppTab.DASHBOARD) }
     var showFirstRunConsent by remember { mutableStateOf(false) }
     var triggerAutoSmsPermissionRequest by remember { mutableStateOf(false) }
     var highlightBudgetCategory by remember { mutableStateOf<String?>(null) }
     // Show a one-time full-screen consent dialog on the very first install. Only after the
     // user taps "I Agree & Continue" do we mark the app as launched and jump to SMS Scan.
+    // Later opens resume a first-run tour that was interrupted before it finished.
     LaunchedEffect(Unit) {
         if (viewModel.isFirstLaunch()) {
             showFirstRunConsent = true
+        } else {
+            viewModel.startTourIfPending()
         }
     }
     // Gesture drawing: disabled by default; double-tap title to toggle.
@@ -821,8 +907,69 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     val budgetsListState    = rememberLazyListState()
     val accountsListState   = rememberLazyListState()
     val smsScanListState    = rememberLazyListState()
+    // First-run tour: each step moves to its screen and brings its control into view (the top of
+    // that screen, or the Merchant rules card on SMS Scan, kept low enough for its tip to fit above
+    // it); see TourStep. Skipping or finishing it lands on SMS Scan's Scan Inbox card.
+    val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+    val tourStep = tourStepIndex?.let { TourStep.entries.getOrNull(it) }
+    val tourDensity = LocalDensity.current
+    var tourWasRunning by remember { mutableStateOf(false) }
+    // Set right before the tour moves to another tab, so the pager slides there (see the pager's
+    // currentTab effect) instead of jumping like a bottom-bar tap.
+    var slideToNextTab by remember { mutableStateOf(false) }
+    // Waits (up to 3 seconds) for [tab]'s screen to settle after sliding in, before scrolling it.
+    suspend fun awaitTourScreen(tab: AppTab) {
+        kotlinx.coroutines.withTimeoutOrNull(3_000) { viewModel.tourSettledPage.first { it == tab.ordinal } }
+    }
+    LaunchedEffect(tourStep) {
+        val step = tourStep
+        if (step == null) {
+            if (tourWasRunning) {
+                tourWasRunning = false
+                slideToNextTab = currentTab != AppTab.AUTO_SCAN
+                currentTab = AppTab.AUTO_SCAN
+                awaitTourScreen(AppTab.AUTO_SCAN)
+                smsScanListState.animateScrollToItem(SMS_SCAN_SCANNER_ITEM)
+            }
+            return@LaunchedEffect
+        }
+        tourWasRunning = true
+        // On the same screen its list scrolls smoothly to the top; a screen that's about to slide
+        // in is set at the top straight away, before it comes into view.
+        val sameScreen = currentTab == step.tab
+        slideToNextTab = !sameScreen
+        currentTab = step.tab
+        val listState = when (step.tab) {
+            AppTab.DASHBOARD -> dashboardListState
+            AppTab.ANALYTICS -> analyticsListState
+            AppTab.BUDGETS -> budgetsListState
+            AppTab.ACCOUNT -> accountsListState
+            AppTab.AUTO_SCAN -> null
+        }
+        when {
+            listState == null -> {
+                awaitTourScreen(AppTab.AUTO_SCAN)
+                smsScanListState.animateScrollToItem(SMS_SCAN_MERCHANT_RULES_ITEM, -with(tourDensity) { 240.dp.roundToPx() })
+            }
+            sameScreen -> listState.animateScrollToItem(0)
+            else -> listState.scrollToItem(0)
+        }
+    }
+    // The add button hides while the Records list is scrolled somewhere in the middle (so it
+    // doesn't cover rows) and fades back in once the list has rested there for 5 seconds.
+    var fabRested by remember { mutableStateOf(true) }
+    LaunchedEffect(dashboardListState) {
+        snapshotFlow { dashboardListState.isScrollInProgress }.collectLatest { scrolling ->
+            if (scrolling) {
+                fabRested = false
+            } else {
+                delay(5_000)
+                fabRested = true
+            }
+        }
+    }
     val fabAlpha by animateFloatAsState(
-        targetValue = if (currentTab == AppTab.DASHBOARD &&
+        targetValue = if (currentTab == AppTab.DASHBOARD && !fabRested &&
             dashboardListState.canScrollBackward && dashboardListState.canScrollForward) 0f else 1f,
         animationSpec = tween(durationMillis = 250),
         label = "FabAlpha"
@@ -837,6 +984,14 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     var showProUpgradeDialog by remember { mutableStateOf(false) }
     var showRestoreDialog by remember { mutableStateOf(false) }
     var showNotificationsPanel by remember { mutableStateOf(false) }
+    var showUpcomingScreen by remember { mutableStateOf(false) }
+    // Upcoming items that are overdue or due within the next 7 days — the top-bar badge count.
+    val recurringForBadge by viewModel.allRecurringTransactions.collectAsStateWithLifecycle()
+    val badgeTodayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+    val upcomingDueSoonCount = remember(recurringForBadge, badgeTodayStart) {
+        val horizon = Calendar.getInstance().apply { timeInMillis = badgeTodayStart; add(Calendar.DAY_OF_YEAR, 8) }.timeInMillis
+        recurringForBadge.count { rec -> !rec.autoLog && (UpcomingSchedule.nextDue(rec)?.let { it < horizon } ?: false) }
+    }
     var expandedNotificationIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     // Set when the user taps "Create missing entry" on a Balance Sync notification whose
     // reported balance didn't match what the app's own transaction history predicted —
@@ -858,6 +1013,10 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                 highlightBudgetCategory = link.categoryKey
                 viewModel.clearPendingDeepLink()
             }
+            is com.example.viewmodel.FinanceViewModel.PendingDeepLink.Upcoming -> {
+                showUpcomingScreen = true
+                viewModel.clearPendingDeepLink()
+            }
             null -> {}
         }
     }
@@ -869,8 +1028,11 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         contract = ActivityResultContracts.RequestPermission()
     ) { }
 
+    // Asked here on later launches; on a fresh install it's asked once the first-run consent is
+    // agreed instead, together with SMS access (see AutoScanHubScreen).
     LaunchedEffect(Unit) {
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            !viewModel.isFirstLaunch() &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestNotificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -937,15 +1099,17 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // ── Logo + Title ──────────────────────────────────────
+                        // The tile is placed by padding (not an offset, which only moved its drawing and left
+                        // the title crowding it), 10dp from the edge like the page content.
                         Row(
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).padding(start = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Start
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Surface(
                                 color = c.accentDim,
                                 shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.size(28.dp).offset(x = 6.dp)
+                                modifier = Modifier.size(28.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -956,17 +1120,65 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "AutoLedger",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 20.sp,
-                                letterSpacing = 0.5.sp,
-                                color = c.text,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
+                            // A bought Pro (a pass or the lifetime licence, not the free trial) adds "PRO" right after the
+                            // title, raised like an exponent until the tops of its capitals are level with the title's.
+                            val proPurchased = isPaidMain && proPlan?.isPurchased == true
+                            Row(modifier = Modifier.weight(1f, fill = false)) {
+                                Text(
+                                    text = "AutoLedger",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 20.sp,
+                                    letterSpacing = 0.5.sp,
+                                    color = c.text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .weight(1f, fill = false)
+                                        .alignByBaseline()
+                                )
+                                if (proPurchased) {
+                                    Text(
+                                        text = "PRO",
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 9.sp,
+                                        letterSpacing = 1.sp,
+                                        color = c.accent,
+                                        maxLines = 1,
+                                        modifier = Modifier
+                                            .alignByBaseline()
+                                            .padding(start = 2.dp)
+                                            // Baselines aligned first, then raised by the difference in cap heights
+                                            // (about 0.71 of the font size: 0.71 × (20 − 9) sp). Drawing only, so it
+                                            // doesn't move anything else.
+                                            .graphicsLayer { translationY = -7.8.sp.toPx() }
+                                    )
+                                }
+                            }
+                        }
+                        // ── Upcoming (planned bills & income) ──────────────────
+                        BadgedBox(
+                            badge = {
+                                // Vivid orange with a white number, like the bell's red badge but in a
+                                // "due soon" colour of its own, so the two counts aren't confused.
+                                if (upcomingDueSoonCount > 0) Badge(
+                                    containerColor = Color(0xFFFF6D00),
+                                    contentColor = Color.White
+                                ) {
+                                    Text(
+                                        if (upcomingDueSoonCount > 99) "99+" else upcomingDueSoonCount.toString(),
+                                        fontSize = 9.sp, fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        ) {
+                            IconButton(onClick = { showUpcomingScreen = true }) {
+                                Icon(
+                                    imageVector = Icons.Default.Event,
+                                    contentDescription = "Upcoming",
+                                    tint = if (upcomingDueSoonCount > 0) c.accent else c.textSecondary
+                                )
+                                TourTip(viewModel, TourStep.UPCOMING)
+                            }
                         }
                         // ── Notification bell ─────────────────────────────────
                         val unreadCount = notifications.count { !it.isRead }
@@ -996,6 +1208,16 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                             }
                         }
                         // ── Hamburger / overflow menu ─────────────────────────
+                        // The tour opens this menu for its theme and backup steps, a moment after the
+                        // Records screen has settled (and keeps it open while they show, since taps on
+                        // a tip count as outside it), then closes it.
+                        val appMenuTourStep = tourStep == TourStep.APP_SETTINGS || tourStep == TourStep.BACKUP_RESTORE
+                        val appMenuTourOpen = rememberTourWindowOpen(viewModel, TourStep.APP_SETTINGS, TourStep.BACKUP_RESTORE)
+                        var appMenuOpenedByTour by remember { mutableStateOf(false) }
+                        LaunchedEffect(appMenuTourOpen) {
+                            if (appMenuTourOpen) showAppMenu = true else if (appMenuOpenedByTour) showAppMenu = false
+                            appMenuOpenedByTour = appMenuTourOpen
+                        }
                         Box {
                             IconButton(
                                 onClick = { showAppMenu = !showAppMenu },
@@ -1009,7 +1231,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                             }
                             DropdownMenu(
                                 expanded = showAppMenu,
-                                onDismissRequest = { showAppMenu = false },
+                                onDismissRequest = { if (!appMenuTourStep) showAppMenu = false },
                                 shape = RoundedCornerShape(16.dp),
                                 containerColor = c.surface,
                                 shadowElevation = 10.dp,
@@ -1018,10 +1240,18 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                 // ── Pro Status entry ──────────────────────────
                                 val proLabel = when {
                                     isPaidMain && proExpiresAt > 0L -> {
-                                        val days = ((proExpiresAt - System.currentTimeMillis()) / 86_400_000L).coerceAtLeast(0L)
-                                        "✦ Pro Trial — ${days}d left"
+                                        // Hours (or minutes) on the last day, so a one-day trial doesn't read "0d left".
+                                        val leftMs = (proExpiresAt - System.currentTimeMillis()).coerceAtLeast(0L)
+                                        val left = when {
+                                            leftMs >= 86_400_000L -> "${leftMs / 86_400_000L}d"
+                                            leftMs >= 3_600_000L -> "${leftMs / 3_600_000L}h"
+                                            else -> "${leftMs / 60_000L}m"
+                                        }
+                                        // A paid pass shows its name; the free trial reads "Pro Trial".
+                                        val plan = proPlan
+                                        if (plan != null && plan.isPurchased) "${plan.label} · $left left" else "Pro Trial $left left"
                                     }
-                                    isPaidMain -> "✦ AutoLedger Pro"
+                                    isPaidMain -> "AutoLedger Pro"
                                     else -> "Upgrade to Pro"
                                 }
                                 val proColor = if (isPaidMain) Color(0xFFFFA000) else c.accent
@@ -1162,6 +1392,8 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                                 modifier = Modifier.scale(0.8f)
                                             )
                                         }
+                                        // Outside the Row: a tip's anchor node would otherwise take a slot in its SpaceBetween.
+                                        TourTip(viewModel, TourStep.APP_SETTINGS)
                                     },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     onClick = {}
@@ -1192,8 +1424,18 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                             Icon(Icons.Default.Restore, contentDescription = "Restore", tint = Color(0xFFFFC107))
                                             Text("Restore", color = c.text)
                                         }
+                                        TourTip(viewModel, TourStep.BACKUP_RESTORE)
                                     },
                                     onClick = { showAppMenu = false; showRestoreDialog = true }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Default.Explore, contentDescription = null, tint = c.accent)
+                                            Text("Take the tour", color = c.text)
+                                        }
+                                    },
+                                    onClick = { showAppMenu = false; viewModel.restartTour() }
                                 )
                                 HorizontalDivider(color = c.divider)
                                 DropdownMenuItem(
@@ -1288,11 +1530,26 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
 
         LaunchedEffect(currentTab) {
             val idx = appTabValues.indexOf(currentTab)
-            if (pagerState.currentPage != idx) pagerState.scrollToPage(idx)
+            val slide = slideToNextTab
+            slideToNextTab = false
+            if (pagerState.currentPage != idx) {
+                // The tour slides from screen to screen so each move is easy to follow; bottom-bar
+                // taps still switch at once.
+                if (slide) {
+                    pagerState.animateScrollToPage(idx, animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing))
+                } else {
+                    pagerState.scrollToPage(idx)
+                }
+            }
         }
         LaunchedEffect(pagerState.settledPage) {
             val tab = appTabValues[pagerState.settledPage]
             if (tab != currentTab) currentTab = tab
+        }
+        // Tour tips show only once their screen has settled (not while the pager is moving).
+        LaunchedEffect(pagerState) {
+            snapshotFlow { if (pagerState.isScrollInProgress) null else pagerState.settledPage }
+                .collect { viewModel.setTourSettledPage(it) }
         }
 
         Box(
@@ -1365,7 +1622,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                         onHighlightConsumed = { highlightBudgetCategory = null }
                     )
                     AppTab.ANALYTICS -> AnalyticsScreen(viewModel, analyticsListState)
-                    AppTab.ACCOUNT   -> AccountScreen(viewModel, accountsListState)
+                    AppTab.ACCOUNT   -> AccountScreen(viewModel, accountsListState, isCurrentTab = currentTab == AppTab.ACCOUNT)
                     AppTab.AUTO_SCAN -> AutoScanHubScreen(
                         viewModel, smsScanListState,
                         autoRequestSmsPermission = triggerAutoSmsPermissionRequest,
@@ -1406,7 +1663,8 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             val latestBackup = availableBackupsForGesture.firstOrNull()
             AlertDialog(
                 onDismissRequest = { showGestureRestoreConfirm = false },
-                containerColor = c.surface,
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg,
                 title = { Text("Restore Latest Backup", fontWeight = FontWeight.Bold, color = c.text) },
                 text = {
                     if (latestBackup == null) {
@@ -1672,6 +1930,8 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         val isIncome = delta > 0
         AlertDialog(
             onDismissRequest = { pendingSyncAdjustment = null },
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg,
             title = { Text(if (isIncome) "Create missing income?" else "Create missing expense?") },
             text = {
                 Text(
@@ -1691,11 +1951,85 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         )
     }
 
+    if (showUpcomingScreen) {
+        UpcomingScreen(viewModel = viewModel, onDismiss = { showUpcomingScreen = false })
+    }
+
+    // Overdue reminder shown on each fresh app start (see FinanceViewModel.showOverduePromptOnLaunch);
+    // opening Upcoming by any route already shows those items, so it dismisses the reminder too (keyed on
+    // both, in case the reminder loads after a notification tap already opened Upcoming).
+    val overduePrompt by viewModel.overduePrompt.collectAsStateWithLifecycle()
+    LaunchedEffect(showUpcomingScreen, overduePrompt) {
+        if (showUpcomingScreen && overduePrompt.isNotEmpty()) viewModel.dismissOverduePrompt()
+    }
+    // It comes up 3 seconds after the app opens (rather than the moment it appears), with a reminder
+    // chime. This runs once MainAppScreen is composed, i.e. after any app-lock unlock.
+    var overduePromptVisible by remember { mutableStateOf(viewModel.overduePromptAnnounced) }
+    LaunchedEffect(overduePrompt.isNotEmpty()) {
+        if (overduePrompt.isEmpty()) {
+            overduePromptVisible = false
+        } else if (!viewModel.overduePromptAnnounced) {
+            delay(3_000)
+            withFrameNanos { }   // frames pause in the background, so this waits until the app is on screen
+            if (!showUpcomingScreen) {
+                viewModel.overduePromptAnnounced = true
+                viewModel.playOverdueReminderSound()
+                overduePromptVisible = true
+            }
+        } else {
+            overduePromptVisible = true
+        }
+    }
+    if (overduePromptVisible && overduePrompt.isNotEmpty() && !showUpcomingScreen) {
+        OverdueReminderDialog(
+            viewModel = viewModel,
+            items = overduePrompt,
+            onView = {
+                viewModel.dismissOverduePrompt()
+                showUpcomingScreen = true
+            },
+            onLater = { viewModel.dismissOverduePrompt() }
+        )
+    }
+
     // ── First-run consent dialog ─────────────────────────────────────────────
+    // The tour's first step: a welcome card over Records rather than a tip on a control, coming up
+    // a moment after Records has settled.
+    val welcomeTourOpen = rememberTourWindowOpen(viewModel, TourStep.WELCOME, delayMs = 400)
+    if (welcomeTourOpen) {
+        ModernDialogFrame(
+            title = TourStep.WELCOME.title,
+            icon = Icons.Default.AutoAwesome,
+            iconColor = c.accent,
+            onDismiss = { viewModel.endTour() },
+            actions = {
+                TextButton(onClick = { viewModel.endTour() }) { Text("Skip tour", color = c.textSecondary) }
+                Spacer(Modifier.weight(1f))
+                Button(
+                    onClick = { viewModel.advanceTour(TourStep.entries.size) },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Start tour", fontWeight = FontWeight.Bold)
+                }
+            }
+        ) {
+            Text(
+                tourText(TourStep.WELCOME, viewModel.isSampleDataActive(), viewModel.isFirstDayProRunning()),
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                color = c.textSecondary
+            )
+        }
+    }
     if (showFirstRunConsent) {
         FirstRunConsentDialog(
             onAgree = {
                 viewModel.markAppLaunched()
+                // A fresh install gets Pro free for its first day, and the guided tour once the
+                // SMS permission request that follows has been answered (see AutoScanHubScreen).
+                viewModel.grantFirstDayPro()
+                viewModel.markTourPending()
                 showFirstRunConsent = false
                 currentTab = AppTab.AUTO_SCAN
                 triggerAutoSmsPermissionRequest = true
@@ -1971,6 +2305,17 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         // Active Month/Period Navigation Selector Header
         item {
             var showFilterMenu by remember { mutableStateOf(false) }
+            // The tour opens this menu for its Delete records step, a moment after the previous tip
+            // has gone (keeping it open while the tip shows, since taps on a tip count as outside
+            // it), and closes it again afterwards.
+            val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+            val deleteTourStep = tourStepIndex == TourStep.DELETE_RECORDS.ordinal
+            val deleteMenuTourOpen = rememberTourWindowOpen(viewModel, TourStep.DELETE_RECORDS)
+            var filterMenuOpenedByTour by remember { mutableStateOf(false) }
+            LaunchedEffect(deleteMenuTourOpen) {
+                if (deleteMenuTourOpen) showFilterMenu = true else if (filterMenuOpenedByTour) showFilterMenu = false
+                filterMenuOpenedByTour = deleteMenuTourOpen
+            }
             var showDashboardProUpgrade by remember { mutableStateOf(false) }
             if (showDashboardProUpgrade) {
                 ProUpgradeDialog(
@@ -1982,7 +2327,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp),
+                    // Bottom only, so the period box and its buttons sit as high as on Analysis and Budgets.
+                    .padding(bottom = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2016,6 +2362,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             Icon(Icons.Default.ChevronRight, contentDescription = "Next Period", tint = c.accent, modifier = Modifier.size(20.dp))
                         }
                     }
+                    TourTip(viewModel, TourStep.PERIOD)
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -2069,61 +2416,33 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
                         DropdownMenu(
                             expanded = showFilterMenu,
-                            onDismissRequest = { showFilterMenu = false },
+                            onDismissRequest = { if (!deleteTourStep) showFilterMenu = false },
                             shape = RoundedCornerShape(16.dp),
                             containerColor = c.surfaceVariant,
                             shadowElevation = 10.dp,
                             modifier = Modifier.width(220.dp)
                         ) {
-                        // Header (non-interactive label — no min-height needed)
-                        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
-                            Text("PERIOD", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
-                        }
-
-                        val modes = listOf(
-                            DisplayMode.DAILY to "Daily",
-                            DisplayMode.WEEKLY to "Weekly",
-                            DisplayMode.MONTHLY to "Monthly",
-                            DisplayMode.THREE_MONTHS to "3 Months",
-                            DisplayMode.SIX_MONTHS to "6 Months",
-                            DisplayMode.ONE_YEAR to "1 Year"
+                        val periodMenuCtx = LocalContext.current
+                        // Stays open after a period is picked, so the highlight can be seen moving to it.
+                        PeriodPickerList(
+                            selected = activeMode,
+                            isPaid = isPaid,
+                            onSelect = { mode -> viewModel.setDisplayMode(mode) },
+                            onLockedTap = {
+                                showFilterMenu = false
+                                Toast.makeText(periodMenuCtx, "Pro feature — unlock in AutoLedger Pro", Toast.LENGTH_SHORT).show()
+                            }
                         )
 
-                        modes.forEach { (mode, label) ->
-                            val isProPeriod = mode == DisplayMode.THREE_MONTHS || mode == DisplayMode.SIX_MONTHS || mode == DisplayMode.ONE_YEAR
-                            val context = LocalContext.current
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .alpha(if (isProPeriod && !isPaid) 0.5f else 1f)
-                                    .clickable {
-                                        if (isProPeriod && !isPaid) {
-                                            showFilterMenu = false
-                                            Toast.makeText(context, "Pro feature — unlock in AutoLedger Pro", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            viewModel.setDisplayMode(mode)
-                                            showFilterMenu = false
-                                        }
-                                    }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp)
-                                    .testTag("filter_mode_${mode.name.lowercase()}")
-                            ) {
-                                Text(label, color = if (activeMode == mode) c.accent else c.text, fontSize = 13.sp,
-                                    fontWeight = if (activeMode == mode) FontWeight.Bold else FontWeight.Normal)
-                                if (isProPeriod && !isPaid) {
-                                    Surface(color = Color(0xFFFFA000), shape = RoundedCornerShape(4.dp)) {
-                                        Text("PRO", fontSize = 7.sp, color = Color.White, fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
-                                    }
-                                } else if (activeMode == mode) {
-                                    Icon(Icons.Default.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(15.dp))
-                                }
-                            }
-                        }
-
                         HorizontalDivider(color = c.divider, thickness = 1.dp, modifier = Modifier.padding(vertical = 4.dp))
+                        Text(
+                            "DISPLAY",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp,
+                            color = c.textSecondary,
+                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp)
+                        )
 
                         DropdownMenuItem(
                             text = {
@@ -2161,7 +2480,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text("Running Balance", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = c.text)
-                                        Text("Pet-tx cumulative total", fontSize = 9.sp, color = c.textSecondary, maxLines = 1)
+                                        Text("Total after each record", fontSize = 9.sp, color = c.textSecondary, maxLines = 1)
                                     }
                                     Switch(
                                         checked = showRunningBalance,
@@ -2186,6 +2505,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                     Icon(Icons.Default.DeleteSweep, contentDescription = "Delete", tint = c.expense, modifier = Modifier.size(18.dp))
                                     Text("Delete Records", fontSize = 13.sp, color = c.expense)
                                 }
+                                TourTip(viewModel, TourStep.DELETE_RECORDS)
                             },
                             onClick = {
                                 showDeleteOptionsSheet = true
@@ -2254,7 +2574,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                         Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
                                     }
                                 },
-                                containerColor = c.surface
+                                modifier = Modifier.dialogOutline(c),
+                                containerColor = c.dialogBg
                             )
                         }
                         Spacer(modifier = Modifier.height(4.dp))
@@ -2450,9 +2771,19 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             } // end if (!isFilterPanelOpen)
 
             // ── Pro savings banner (free users, when SMS transactions exist this month) ─
+            // Shown while Pro isn't active (never bought, or expired); tapping it opens the Pro page.
             if (!isPaid && autoTrackedCount > 0) {
                 item {
+                    var showBannerProUpgrade by remember { mutableStateOf(false) }
+                    if (showBannerProUpgrade) {
+                        ProUpgradeDialog(
+                            autoTrackedThisMonth = autoTrackedCount,
+                            viewModel = viewModel,
+                            onDismiss = { showBannerProUpgrade = false }
+                        )
+                    }
                     Surface(
+                        onClick = { showBannerProUpgrade = true },
                         color = c.accent.copy(0.07f),
                         shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, c.accent.copy(0.2f)),
@@ -2467,9 +2798,10 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text("$autoTrackedCount transactions auto-tracked this month",
                                     fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = c.text)
-                                Text("Upgrade Pro to keep automation running →",
+                                Text("Upgrade to Pro to keep automation running",
                                     fontSize = 11.sp, color = c.accent)
                             }
+                            Icon(Icons.Default.ChevronRight, contentDescription = "Open AutoLedger Pro", tint = c.accent, modifier = Modifier.size(20.dp))
                         }
                     }
                 }
@@ -2522,15 +2854,29 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             FilterChip(
                                 selected = sel,
                                 onClick = { filterTypes = if (sel) filterTypes - t else filterTypes + t },
-                                label = { Text(t.lowercase().replaceFirstChar { it.uppercase() }, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = {
+                                    // Bold like the "Add category filter…" button below; a selected chip shows
+                                    // through its color, outline and icon.
+                                    Text(
+                                        t.lowercase().replaceFirstChar { it.uppercase() },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                // Explicit tint — otherwise an unselected chip's icon falls back to the
+                                // Material primary color and the chip reads as already selected.
+                                leadingIcon = {
+                                    Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = if (sel) color else c.textTertiary)
+                                },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = color.copy(alpha = 0.18f), selectedLabelColor = color,
-                                    containerColor = c.divider, labelColor = c.textSecondary
+                                    containerColor = Color.Transparent, labelColor = c.textSecondary
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true, selected = sel,
-                                    selectedBorderColor = color.copy(0.4f), borderColor = c.text.copy(0.1f)
+                                    selectedBorderColor = color, borderColor = c.text.copy(alpha = 0.15f)
                                 )
                             )
                         }
@@ -3122,7 +3468,9 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         ModalBottomSheet(
             onDismissRequest = { showDeleteOptionsSheet = false },
             sheetState = sheetState,
-            containerColor = c.surface,
+            // Same pop-up color as the dialogs; its outline (if any) follows the sheet's top corners.
+            modifier = c.dialogOutline?.let { Modifier.border(1.dp, it, BottomSheetDefaults.ExpandedShape) } ?: Modifier,
+            containerColor = c.dialogBg,
             tonalElevation = 4.dp
         ) {
             Column(
@@ -3250,7 +3598,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                             Text("Cancel", color = c.text)
                         }
                     },
-                    containerColor = c.border
+                    modifier = Modifier.dialogOutline(c),
+                    containerColor = c.dialogBg
                 )
             }
         }
@@ -3294,7 +3643,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                     Text("Cancel", color = c.text)
                 }
             },
-            containerColor = c.surface
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg
         )
     }
 
@@ -3324,7 +3674,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                         Text("Cancel", color = c.text)
                     }
                 },
-                containerColor = c.surface
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg
             )
         } else {
             EditTransactionDialog(
@@ -3392,6 +3743,38 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         else -> emptySet()
     }
     var showAnalyticsCatFilterMenu by remember { mutableStateOf(false) }
+    // The tour opens this menu for its Budgeted only step once this screen has slid in and settled
+    // (switching to a mode that has it, if needed), keeps it open while the tip shows, and closes
+    // it again afterwards.
+    val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+    val budgetedTourStep = tourStepIndex == TourStep.ANALYSIS_BUDGETED.ordinal
+    val budgetedMenuTourOpen = rememberTourWindowOpen(viewModel, TourStep.ANALYSIS_BUDGETED)
+    var catFilterMenuOpenedByTour by remember { mutableStateOf(false) }
+    LaunchedEffect(budgetedMenuTourOpen) {
+        if (budgetedMenuTourOpen) {
+            if (selectedMode == AnalyticsMode.ACCOUNT_ANALYSIS) viewModel.setSelectedAnalyticsModeIdx(AnalyticsMode.EXPENSE_OVERVIEW.ordinal)
+            showAnalyticsCatFilterMenu = true
+        } else if (catFilterMenuOpenedByTour) {
+            showAnalyticsCatFilterMenu = false
+        }
+        catFilterMenuOpenedByTour = budgetedMenuTourOpen
+    }
+    // The tour's Expense flow step switches to that mode a moment after the previous tip has gone,
+    // and switches back to the mode shown before once the tour has slid on to the next screen.
+    val flowTourStep = tourStepIndex == TourStep.ANALYSIS_FLOW.ordinal
+    val flowTourShowing = rememberTourWindowOpen(viewModel, TourStep.ANALYSIS_FLOW)
+    var modeBeforeFlowTour by rememberSaveable { mutableStateOf<Int?>(null) }
+    LaunchedEffect(flowTourShowing, flowTourStep) {
+        if (flowTourShowing) {
+            if (modeBeforeFlowTour == null) modeBeforeFlowTour = selectedModeIdx
+            viewModel.setSelectedAnalyticsModeIdx(AnalyticsMode.EXPENSE_FLOW.ordinal)
+        } else if (!flowTourStep) {
+            val previous = modeBeforeFlowTour ?: return@LaunchedEffect
+            if (tourStepIndex != null) delay(700)
+            viewModel.setSelectedAnalyticsModeIdx(previous)
+            modeBeforeFlowTour = null
+        }
+    }
 
     // Records↔Analytics bidirectional period sync
     val activeMode by viewModel.displayMode.collectAsStateWithLifecycle()
@@ -3467,6 +3850,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
     } else recalcCategoryTotals
     val displayOverviewTotal = if (analyticsShowBudgetedOnly) displayCategoryTotals.sumOf { it.total }
         else if (analyticsCategoryFilter.isEmpty()) totalOverviewSum else filteredOverviewTotal
+    // "Budgeted Only" can hide every category of a period whose spending sits entirely in
+    // unbudgeted categories — say so instead of the misleading "No data" message.
+    val budgetedOnlyHidesAll = analyticsShowBudgetedOnly && displayCategoryTotals.isEmpty() && recalcCategoryTotals.isNotEmpty()
     // Category-filtered transactions for flow & account analysis.
     // "Budgeted Only" has no UI toggle in Account Analysis (the category-filter icon is
     // only shown for the Overview/Flow modes), so it must never silently apply there —
@@ -3558,39 +3944,21 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                             shape = RoundedCornerShape(16.dp),
                             containerColor = c.surfaceVariant,
                             shadowElevation = 10.dp,
-                            modifier = Modifier.widthIn(min = 170.dp, max = 240.dp)
+                            modifier = Modifier.width(220.dp)
                         ) {
-                            Text(
-                                "PERIOD",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = c.textSecondary,
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
-                            )
-                            // Plain clickable Row instead of DropdownMenuItem: Material3's
-                            // DropdownMenuItem enforces a 48dp minimum row height regardless
-                            // of contentPadding, which was the cause of the large gaps between
-                            // period entries — a custom Row lets us use a compact, real height.
-                            listOf("DAILY" to "Daily", "WEEKLY" to "Weekly", "MONTHLY" to "Monthly", "3M" to "3 Months", "6M" to "6 Months", "1Y" to "1 Year").forEach { (key, label) ->
-                                val isProPeriod = key == "3M" || key == "6M" || key == "1Y"
-                                val ctx = LocalContext.current
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (isProPeriod && !isPaid) { showPeriodMenu = false; Toast.makeText(ctx, "Pro feature — unlock in AutoLedger Pro", Toast.LENGTH_SHORT).show() }
-                                            else { timeFilter = key; showPeriodMenu = false }
-                                        }
-                                        .padding(horizontal = 14.dp, vertical = 9.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(label, color = if (timeFilter == key) c.accent else if (isProPeriod && !isPaid) c.textTertiary else c.text, fontSize = 13.sp)
-                                    if (isProPeriod && !isPaid) Surface(color = Color(0xFFFFA000), shape = RoundedCornerShape(4.dp)) {
-                                        Text("PRO", fontSize = 7.sp, color = Color.White, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 3.dp, vertical = 1.dp))
-                                    } else if (timeFilter == key) Icon(Icons.Default.Check, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                            // Picking a period goes through the shared display mode, which the
+                            // Records↔Analytics sync above turns into this screen's timeFilter. The
+                            // menu stays open, so the highlight can be seen moving to the new period.
+                            val periodMenuCtx = LocalContext.current
+                            PeriodPickerList(
+                                selected = activeMode,
+                                isPaid = isPaid,
+                                onSelect = { mode -> viewModel.setDisplayMode(mode) },
+                                onLockedTap = {
+                                    showPeriodMenu = false
+                                    Toast.makeText(periodMenuCtx, "Pro feature — unlock in AutoLedger Pro", Toast.LENGTH_SHORT).show()
                                 }
-                            }
+                            )
                         }
                     }
 
@@ -3606,14 +3974,18 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                             )
                         }
                         Box {
+                            // Lit up while any filter applies: picked categories or Budgeted Only (which
+                            // clears the picked ones).
+                            val catFilterActive = analyticsCategoryFilter.isNotEmpty() || analyticsShowBudgetedOnly
                             CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                             FilledTonalIconButton(
                                 onClick = {
                                     showAnalyticsCatFilterMenu = true  // always open; free users get first 3
                                 },
                                 colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                    containerColor = if (analyticsCategoryFilter.isNotEmpty()) c.accent.copy(alpha = 0.18f) else if (c.isBorderless) Color.Transparent else c.divider,
-                                    contentColor = if (analyticsCategoryFilter.isNotEmpty()) c.accent else c.text
+                                    containerColor = if (catFilterActive) c.accent.copy(alpha = 0.18f)
+                                        else if (c.isBorderless) Color.Transparent else c.divider,
+                                    contentColor = if (catFilterActive) c.accent else c.text
                                 ),
                                 modifier = Modifier.size(36.dp).let { if (c.isBorderless) it.border(1.dp, c.flatBorder, CircleShape) else it }
                             ) {
@@ -3622,7 +3994,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                             }
                             DropdownMenu(
                                 expanded = showAnalyticsCatFilterMenu,
-                                onDismissRequest = { showAnalyticsCatFilterMenu = false },
+                                onDismissRequest = { if (!budgetedTourStep) showAnalyticsCatFilterMenu = false },
                                 shape = RoundedCornerShape(16.dp),
                                 containerColor = c.surfaceVariant,
                                 shadowElevation = 10.dp,
@@ -3654,6 +4026,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                                             }
                                             if (analyticsShowBudgetedOnly) Icon(Icons.Default.Check, null, tint = c.accent, modifier = Modifier.size(14.dp))
                                         }
+                                        TourTip(viewModel, TourStep.ANALYSIS_BUDGETED)
                                     },
                                     onClick = {
                                         viewModel.setAnalyticsShowBudgetedOnly(!analyticsShowBudgetedOnly)
@@ -3764,7 +4137,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         totalLabel = "Total Spent",
                         breakdownLabel = "CATEGORY WISE BREAKDOWN",
                         percentSuffix = "of expenses",
-                        emptyMessage = "No expense data available for this period.",
+                        emptyMessage = if (budgetedOnlyHidesAll) {
+                            "No spending in budgeted categories for this period. Pick \"All Categories\" in the category filter to see everything."
+                        } else "No expense data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
                         budgetedCategoryNames = budgetedCatNamesForFilter,
@@ -3783,7 +4158,9 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         totalLabel = "Total Received",
                         breakdownLabel = "INCOME BREAKDOWN",
                         percentSuffix = "of income",
-                        emptyMessage = "No income data available for this period.",
+                        emptyMessage = if (budgetedOnlyHidesAll) {
+                            "No income in budgeted categories for this period. Pick \"All Categories\" in the category filter to see everything."
+                        } else "No income data available for this period.",
                         decimalPlaces = accountAmountDecimals,
                         indianFormat = useIndianNumberFormat,
                         budgetedCategoryNames = budgetedCatNamesForFilter,
@@ -3797,26 +4174,30 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             AnalyticsMode.EXPENSE_FLOW -> {
                 item {
                     val flowCtxExpense = LocalContext.current
-                    AnalyticsFlowSection(
-                        title = "Expense Flow",
-                        points = flowPoints,
-                        showIncome = false,
-                        accent = c.expense,
-                        emptyMessage = "No expense flow available for this period.",
-                        decimalPlaces = accountAmountDecimals,
-                        indianFormat = useIndianNumberFormat,
-                        onDayClick = { point ->
-                            val cal = java.util.Calendar.getInstance().apply { timeInMillis = point.dateMillis }
-                            val dayTxns = categoryFilteredTxns.filter { tx ->
-                                val tc = java.util.Calendar.getInstance().apply { timeInMillis = tx.timestamp }
-                                tc.get(java.util.Calendar.YEAR) == cal.get(java.util.Calendar.YEAR) &&
-                                tc.get(java.util.Calendar.DAY_OF_YEAR) == cal.get(java.util.Calendar.DAY_OF_YEAR) &&
-                                tx.type == "EXPENSE"
+                    Box {
+                        AnalyticsFlowSection(
+                            title = "Expense Flow",
+                            points = flowPoints,
+                            showIncome = false,
+                            accent = c.expense,
+                            emptyMessage = "No expense flow available for this period.",
+                            decimalPlaces = accountAmountDecimals,
+                            indianFormat = useIndianNumberFormat,
+                            onDayClick = { point ->
+                                val cal = java.util.Calendar.getInstance().apply { timeInMillis = point.dateMillis }
+                                val dayTxns = categoryFilteredTxns.filter { tx ->
+                                    val tc = java.util.Calendar.getInstance().apply { timeInMillis = tx.timestamp }
+                                    tc.get(java.util.Calendar.YEAR) == cal.get(java.util.Calendar.YEAR) &&
+                                    tc.get(java.util.Calendar.DAY_OF_YEAR) == cal.get(java.util.Calendar.DAY_OF_YEAR) &&
+                                    tx.type == "EXPENSE"
+                                }
+                                if (dayTxns.isEmpty()) Toast.makeText(flowCtxExpense, "No expenses on ${point.fullLabel}", Toast.LENGTH_SHORT).show()
+                                else flowDayItem = point to dayTxns
                             }
-                            if (dayTxns.isEmpty()) Toast.makeText(flowCtxExpense, "No expenses on ${point.fullLabel}", Toast.LENGTH_SHORT).show()
-                            else flowDayItem = point to dayTxns
-                        }
-                    )
+                        )
+                        // Above the card, so the chart itself stays in view.
+                        TourTip(viewModel, TourStep.ANALYSIS_FLOW, preferAbove = true)
+                    }
                 }
             }
 
@@ -3874,7 +4255,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
             amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
         }
-        val amtFormatter = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
+        val amtFormatter = remember(useIndianNumberFormat, accountAmountDecimals) { plainAmountFormat(useIndianNumberFormat, accountAmountDecimals) }
         val dateFormatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         var expandedAccountNoteIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
         var allAccountNotesExpanded by remember { mutableStateOf(false) }
@@ -4241,6 +4622,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             TransactionOptionsPopup(
                 tx = optTx,
                 customCategories = customCats,
+                amountFormat = amtFormatter,
                 onDismiss = { acctTxOptionsFor = null },
                 onDuplicate = { viewModel.duplicateTransaction(optTx) },
                 onEdit = { acctTxForEdit = optTx },
@@ -4259,7 +4641,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     ) { Text("Delete", fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { acctTxForDeleteConfirm = null }) { Text("Cancel", color = c.text) } },
-                containerColor = c.surface
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg
             )
         }
         acctTxForEdit?.let { editTx ->
@@ -4276,7 +4659,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         ) { Text("Delete", fontWeight = FontWeight.Bold) }
                     },
                     dismissButton = { TextButton(onClick = { showAcctEditDeleteConfirm = false }) { Text("Cancel", color = c.text) } },
-                    containerColor = c.surface
+                    modifier = Modifier.dialogOutline(c),
+                    containerColor = c.dialogBg
                 )
             } else {
                 EditTransactionDialog(
@@ -4292,8 +4676,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
 
     // Flow day breakdown dialog — shown when a calendar day is tapped in flow modes
     flowDayItem?.let { (point, txList) ->
-        val decFormat = remember(accountAmountDecimals) {
-            DecimalFormat(if (accountAmountDecimals <= 0) "₹#,##0" else "₹#,##0." + "0".repeat(accountAmountDecimals))
+        val decFormat = remember(accountAmountDecimals, useIndianNumberFormat) {
+            amountDecimalFormat(accountAmountDecimals, useIndianNumberFormat)
         }
         val sdf = remember { SimpleDateFormat("hh:mm a", Locale.getDefault()) }
         val accent = if (txList.firstOrNull()?.type == "INCOME") c.income else c.expense
@@ -4302,7 +4686,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         val txsWithNotes = txList.filter { userNoteFrom(it.note).isNotBlank() }
         AlertDialog(
             onDismissRequest = { flowDayItem = null },
-            containerColor = c.surface,
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg,
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -4419,7 +4804,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         // Recomputed live (not a frozen snapshot) so duplicating/editing/deleting a
         // transaction while this dialog is open updates the list immediately.
         val txList = overviewTransactions.filter { it.category.equals(cat.category.name, ignoreCase = true) }
-        val amtFormatter = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
+        val amtFormatter = remember(useIndianNumberFormat, accountAmountDecimals) { plainAmountFormat(useIndianNumberFormat, accountAmountDecimals) }
         val dateFormatter = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         val txsWithNotesCat = txList.filter { userNoteFrom(it.note).isNotBlank() }
         val periodLabelA = formatAnalyticsPeriodLabel(rawMonthYear, timeFilter, anchorTime)
@@ -4599,6 +4984,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             TransactionOptionsPopup(
                 tx = optTx,
                 customCategories = customCats,
+                amountFormat = amtFormatter,
                 onDismiss = { catTxOptionsFor = null },
                 onDuplicate = { viewModel.duplicateTransaction(optTx) },
                 onEdit = { catTxForEdit = optTx },
@@ -4617,7 +5003,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     ) { Text("Delete", fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { catTxForDeleteConfirm = null }) { Text("Cancel", color = c.text) } },
-                containerColor = c.surface
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg
             )
         }
         catTxForEdit?.let { editTx ->
@@ -4634,7 +5021,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         ) { Text("Delete", fontWeight = FontWeight.Bold) }
                     },
                     dismissButton = { TextButton(onClick = { showCatEditDeleteConfirm = false }) { Text("Cancel", color = c.text) } },
-                    containerColor = c.surface
+                    modifier = Modifier.dialogOutline(c),
+                    containerColor = c.dialogBg
                 )
             } else {
                 EditTransactionDialog(
@@ -4704,7 +5092,8 @@ private fun AnalyticsOverviewSection(
         Surface(
             color = c.cardBg,
             shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
-            border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+            // A little brighter than the other cards' border, so the chart card stands out.
+            border = if (c.isBorderless) null else BorderStroke(1.dp, c.borderStrong),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -5329,7 +5718,13 @@ private fun AnalyticsFlowSection(
                                 ) {
                                     Text(point.fullLabel, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                     Text("\u00b7", color = Color.White.copy(alpha = 0.6f), fontSize = 11.sp)
-                                    AmountText(decFormat.format(activeValue), color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                    AmountText(
+                                        decFormat.format(activeValue),
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        decimalColor = Color.White.copy(alpha = 0.7f)
+                                    )
                                 }
                             }
                         }
@@ -5972,7 +6367,7 @@ fun iconLabel(key: String): String = when (key) {
     "cab" -> "Cab"
     "loan_emi" -> "Loan/EMI"
     "lend" -> "Lend"
-    "borrowed_money" -> "Borrowed"
+    "borrowed_money" -> "Repayment"
     "others" -> "Others"
     "donation" -> "Donation"
     "parking" -> "Parking"
@@ -6119,6 +6514,177 @@ val categoryColorsList = listOf(
 // SCREEN 3 — BUDGETS
 // ═══════════════════════════════════════════════════════════════════════════
 
+/**
+ * Whether a menu or window the tour opens for [steps] should be open: true once one of them is the
+ * current step and its screen has settled, after a short pause, so it opens after the move to that
+ * screen instead of during it. It stays true while the tour moves between [steps] and turns false
+ * as soon as the tour moves on.
+ */
+@Composable
+private fun rememberTourWindowOpen(viewModel: FinanceViewModel, vararg steps: TourStep, delayMs: Long = 350L): Boolean {
+    val current by viewModel.tourStep.collectAsStateWithLifecycle()
+    val settledPage by viewModel.tourSettledPage.collectAsStateWithLifecycle()
+    val step = current?.let { TourStep.entries.getOrNull(it) }?.takeIf { it in steps }
+    val onItsScreen = step != null && settledPage == step.tab.ordinal
+    var open by remember { mutableStateOf(false) }
+    LaunchedEffect(step != null, onItsScreen) {
+        if (step == null) {
+            open = false
+        } else if (onItsScreen && !open) {
+            delay(delayMs)
+            open = true
+        }
+    }
+    return open && step != null
+}
+
+/**
+ * Tip for one tour step: an accent card with a caret pointing at the control it's placed in (call
+ * it inside that control's layout), shown while [step] is the tour's current step and its screen
+ * has settled in the pager. It sits below the control ([preferAbove]: above it) and flips to the
+ * other side when there's no room. It fades and grows in [appearDelayMs] after it's composed (once
+ * any menu, window or scroll the step started has finished), and fades out before Next or Skip
+ * moves the tour on.
+ */
+@Composable
+private fun TourTip(viewModel: FinanceViewModel, step: TourStep, preferAbove: Boolean = false, appearDelayMs: Long = 300L) {
+    val current by viewModel.tourStep.collectAsStateWithLifecycle()
+    val settledPage by viewModel.tourSettledPage.collectAsStateWithLifecycle()
+    if (current != step.ordinal || settledPage != step.tab.ordinal) return
+    var ready by remember { mutableStateOf(false) }
+    val appear = remember { Animatable(0f) }
+    val tipScope = rememberCoroutineScope()
+    var leaving by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(appearDelayMs)
+        ready = true
+        appear.animateTo(1f, tween(durationMillis = 220, easing = FastOutSlowInEasing))
+    }
+    if (!ready) return
+    val leaveThen: (() -> Unit) -> Unit = { moveOn ->
+        if (!leaving) {
+            leaving = true
+            tipScope.launch {
+                appear.animateTo(0f, tween(durationMillis = 150))
+                moveOn()
+            }
+        }
+    }
+    val c = LocalAppColors.current
+    val density = LocalDensity.current
+    val hostView = LocalView.current
+    val text = tourText(step, viewModel.isSampleDataActive(), viewModel.isFirstDayProRunning())
+    // Set where the card is placed and read while drawing: caret centre (px from the card's left
+    // edge) and whether the card ended up above the control.
+    var caretX by remember { mutableIntStateOf(0) }
+    var above by remember { mutableStateOf(false) }
+    val positionProvider = remember(density, hostView, preferAbove) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize
+            ): IntOffset {
+                val margin = with(density) { 12.dp.roundToPx() }
+                val gap = with(density) { 2.dp.roundToPx() }
+                val anchor = anchorBounds.translate(panelWindowOffset(hostView))
+                val anchorCenter = anchor.left + anchor.width / 2
+                val x = (anchorCenter - popupContentSize.width / 2)
+                    .coerceAtMost(windowSize.width - popupContentSize.width - margin)
+                    .coerceAtLeast(margin)
+                val fitsBelow = anchor.bottom + gap + popupContentSize.height <= windowSize.height - margin
+                val fitsAbove = anchor.top - gap - popupContentSize.height >= margin
+                above = if (preferAbove) fitsAbove || !fitsBelow else !fitsBelow && fitsAbove
+                caretX = anchorCenter - x
+                return IntOffset(x, if (above) anchor.top - gap - popupContentSize.height else anchor.bottom + gap)
+            }
+        }
+    }
+    val stepCount = TourStep.entries.size
+    Popup(popupPositionProvider = positionProvider, properties = PopupProperties(focusable = false, dismissOnClickOutside = false)) {
+        Column(
+            modifier = Modifier
+                .width(272.dp)
+                .graphicsLayer {
+                    alpha = appear.value
+                    val scale = 0.9f + 0.1f * appear.value
+                    scaleX = scale
+                    scaleY = scale
+                    // Grows out of the caret, toward the control it points at.
+                    transformOrigin = TransformOrigin((caretX / size.width).coerceIn(0f, 1f), if (above) 1f else 0f)
+                }
+        ) {
+            TourCaret(color = c.accent, pointsUp = true, visible = { !above }, centerX = { caretX })
+            Surface(shape = RoundedCornerShape(14.dp), color = c.accent, contentColor = c.bg, shadowElevation = 8.dp) {
+                Column(modifier = Modifier.padding(start = 14.dp, top = 12.dp, end = 8.dp, bottom = 2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(step.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                        Text("${step.ordinal + 1}/$stepCount", fontSize = 11.sp, modifier = Modifier.padding(end = 6.dp))
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(text, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(end = 6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        TextButton(onClick = { leaveThen { viewModel.endTour() } }, colors = ButtonDefaults.textButtonColors(contentColor = c.bg)) {
+                            Text("Skip tour", fontSize = 12.sp)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = { leaveThen { viewModel.advanceTour(stepCount) } },
+                            colors = ButtonDefaults.textButtonColors(contentColor = c.bg)
+                        ) {
+                            Text(if (step.ordinal == stepCount - 1) "Done" else "Next", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            TourCaret(color = c.accent, pointsUp = false, visible = { above }, centerX = { caretX })
+        }
+    }
+}
+
+/** The 8dp strip above or below a tour tip holding its caret; both strips always take their space,
+ *  so the card's size doesn't change when it flips, and only the one facing the control is drawn. */
+@Composable
+private fun TourCaret(color: Color, pointsUp: Boolean, visible: () -> Boolean, centerX: () -> Int) {
+    Canvas(modifier = Modifier.fillMaxWidth().height(8.dp)) {
+        if (!visible()) return@Canvas
+        val half = 8.dp.toPx()
+        val x = centerX().toFloat().coerceIn(half + 12.dp.toPx(), size.width - half - 12.dp.toPx())
+        val tipY = if (pointsUp) 0f else size.height
+        val baseY = if (pointsUp) size.height else 0f
+        drawPath(
+            Path().apply {
+                moveTo(x - half, baseY)
+                lineTo(x, tipY)
+                lineTo(x + half, baseY)
+                close()
+            },
+            color = color
+        )
+    }
+}
+
+/**
+ * Where the popup panel window [view] is in (a dropdown menu's, for instance) sits relative to the
+ * app window. Popups are positioned against the app window, but a control inside a menu is measured
+ * in the menu's own window, so a tip pointing at it needs this shift. Zero in the app window or a
+ * dialog window, which popups opened inside them are already positioned against.
+ */
+private fun panelWindowOffset(view: android.view.View): IntOffset {
+    if (view.windowToken == null || view.windowToken == view.applicationWindowToken) return IntOffset.Zero
+    val appWindow = view.context.findActivity()?.window?.decorView ?: return IntOffset.Zero
+    val panel = IntArray(2).also { view.rootView.getLocationOnScreen(it) }
+    val app = IntArray(2).also { appWindow.getLocationOnScreen(it) }
+    return IntOffset(panel[0] - app[0], panel[1] - app[1])
+}
+
+private tailrec fun android.content.Context.findActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** Budgets tab — manage per-category monthly limits and expected income targets.
  * Features:
  *  - Global spend vs limit progress bar
@@ -6165,6 +6731,9 @@ fun BudgetsScreen(
     var showBudgetKebabFor by remember { mutableStateOf<String?>(null) }
     val budgetScreenCtx = LocalContext.current
     val showBudgetedOnly by viewModel.budgetShowBudgetedOnly.collectAsStateWithLifecycle()
+    // The toggle is Pro-only (non-Pro users can't switch it), so its filtering must only apply
+    // when it's actually usable — the saved preference alone isn't enough.
+    val budgetedOnlyActive = showBudgetedOnly && isPaid
     val activeCategoryTypeTab by viewModel.budgetCategoryTab.collectAsStateWithLifecycle()
     var categoryOrderKeys by remember(activeCategoryTypeTab) { mutableStateOf<List<String>>(emptyList()) }
     var draggingItemKey by remember { mutableStateOf<String?>(null) }
@@ -6250,6 +6819,50 @@ fun BudgetsScreen(
         amountDecimalFormat(budgetAmountDecimals, useIndianNumberFormat)
     }
 
+    // Tour: its "Budgeted categories" step points at the first budgeted expense category with
+    // spending this month, and its "Category details" step opens that category's details at the
+    // Daily Breakdown. Both are skipped when there's no such category.
+    val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+    val tourBudgetCategory = if (tourStepIndex == TourStep.BUDGET_CATEGORY.ordinal || tourStepIndex == TourStep.BUDGET_DETAILS.ordinal) {
+        standardCategoriesList.firstOrNull { cat ->
+            cat.type == "EXPENSE" &&
+                activeBudgets.any { it.category.equals(cat.name, ignoreCase = true) && it.amountLimit > 0 } &&
+                monthExpenses.any { it.category.equals(cat.name, ignoreCase = true) }
+        }
+    } else null
+    val latestTourBudgetCategory by rememberUpdatedState(tourBudgetCategory)
+    val tourCategoryInView = remember { BringIntoViewRequester() }
+    var detailsOpenedByTour by remember { mutableStateOf(false) }
+    LaunchedEffect(tourStepIndex) {
+        when (tourStepIndex) {
+            TourStep.BUDGET_CATEGORY.ordinal -> {
+                viewModel.setBudgetCategoryTab("EXPENSE")
+                // Lets the list switch tabs and finish the tour's scroll to the top first.
+                delay(400)
+                if (latestTourBudgetCategory == null) viewModel.advanceTour(TourStep.entries.size, steps = 2)
+                else tourCategoryInView.bringIntoView()
+            }
+            TourStep.BUDGET_DETAILS.ordinal -> {
+                val target = latestTourBudgetCategory
+                if (target == null) {
+                    viewModel.advanceTour(TourStep.entries.size)
+                } else {
+                    // Opens a moment after the previous tip has gone (tapping the category has
+                    // already opened it).
+                    if (showBudgetCategoryDetailFor == null) {
+                        delay(350)
+                        showBudgetCategoryDetailFor = target
+                    }
+                    detailsOpenedByTour = true
+                }
+            }
+            else -> if (detailsOpenedByTour) {
+                showBudgetCategoryDetailFor = null
+                detailsOpenedByTour = false
+            }
+        }
+    }
+
     LazyColumn(
         state = listState,
         modifier = Modifier
@@ -6325,6 +6938,7 @@ fun BudgetsScreen(
                             )
                         }
                         }
+                        TourTip(viewModel, TourStep.BUDGETS_BUDGETED)
                     } // end Box
 
                     // Shrink to icon-only when EITHER the current month label itself is
@@ -6424,7 +7038,7 @@ fun BudgetsScreen(
         val globalBudgetLimit = activeBudgets
             .filter { expenseCatNames.contains(it.category.lowercase()) }
             .sumOf { it.amountLimit }
-        val globalBudgetSpend = if (showBudgetedOnly) {
+        val globalBudgetSpend = if (budgetedOnlyActive) {
             monthExpenses.filter { tx -> budgetCategoryNames.contains(tx.category.lowercase()) }.sumOf { it.amount }
         } else {
             monthExpenses.sumOf { it.amount }
@@ -6537,7 +7151,7 @@ fun BudgetsScreen(
             val incomeReceivedTotal = txs.filter {
                 val txMonth = sdfMonth.format(Date(it.timestamp))
                 txMonth == rawMonthYear && it.type == "INCOME" &&
-                    (!showBudgetedOnly || incomeBudgetCatNames.contains(it.category.lowercase()))
+                    (!budgetedOnlyActive || incomeBudgetCatNames.contains(it.category.lowercase()))
             }.sumOf { it.amount }
             if (incomeExpectedTotal > 0) {
                 item {
@@ -6694,6 +7308,7 @@ fun BudgetsScreen(
                     val progressColor = budgetProgressColor(percent, c)
                     val remaining = limit - catSpend
                     val isHighlighted = cat.name.equals(highlightCategoryKey, ignoreCase = true)
+                    val isTourCategory = cat.name == tourBudgetCategory?.name
                     Surface(
                         color = if (c.isBorderless) Color.Transparent else if (isDragging) c.surfaceVariant else c.cardBg,
                         shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
@@ -6701,11 +7316,18 @@ fun BudgetsScreen(
                                  else if (c.isBorderless) null else BorderStroke(1.dp, if (isDragging) cat.color else cat.color.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (isTourCategory) Modifier.bringIntoViewRequester(tourCategoryInView) else Modifier)
                             .offset(y = if (isDragging) dragOffsetDp else 0.dp)
                             .scale(if (isDragging) 1.02f else 1f)
                             .clickable {
                                 val catTxs = if (activeCategoryTypeTab == "EXPENSE") { monthExpenses.filter { it.category.equals(cat.name, ignoreCase = true) } } else { txs.filter { tx -> sdfMonth.format(Date(tx.timestamp)) == rawMonthYear && tx.type == "INCOME" && tx.category.equals(cat.name, ignoreCase = true) } }
-                                if (catTxs.isEmpty()) { Toast.makeText(budgetScreenCtx, "No transactions for ${cat.displayName} this period.", Toast.LENGTH_SHORT).show() } else { showBudgetCategoryDetailFor = cat }
+                                if (catTxs.isEmpty()) {
+                                    Toast.makeText(budgetScreenCtx, "No transactions for ${cat.displayName} this period.", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    showBudgetCategoryDetailFor = cat
+                                    // Opening the category the tour points at moves the tour on to its details.
+                                    if (isTourCategory && tourStepIndex == TourStep.BUDGET_CATEGORY.ordinal) viewModel.advanceTour(TourStep.entries.size)
+                                }
                             }
                             .pointerInput(cat.name) {
                             detectDragGesturesAfterLongPress(
@@ -6805,6 +7427,8 @@ fun BudgetsScreen(
                                 }
                             }
                         }
+                        // After the list has scrolled the category into view.
+                        if (isTourCategory) TourTip(viewModel, TourStep.BUDGET_CATEGORY, appearDelayMs = 600)
                     } // end Surface
                     } // end key(cat.name)
                     if (c.isBorderless && budgetCatIdx < budgetedCats.size - 1) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
@@ -7166,7 +7790,8 @@ fun BudgetsScreen(
 
         AlertDialog(
             onDismissRequest = { showBudgetAmountDialog = null },
-            containerColor = c.surface,
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg,
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Surface(shape = CircleShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(40.dp)) {
@@ -7235,7 +7860,7 @@ fun BudgetsScreen(
 
     // ── Budget category detail popup ─────────────────────────────────────────
     showBudgetCategoryDetailFor?.let { cat ->
-        val amtFmt = remember(useIndianNumberFormat) { plainAmountFormat(useIndianNumberFormat) }
+        val amtFmt = remember(useIndianNumberFormat, budgetAmountDecimals) { plainAmountFormat(useIndianNumberFormat, budgetAmountDecimals) }
         val sdf = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
         val categoryTxs = remember(cat.name, rawMonthYear, activeCategoryTypeTab, txs) {
             if (activeCategoryTypeTab == "EXPENSE") {
@@ -7306,6 +7931,30 @@ fun BudgetsScreen(
             try { SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(SimpleDateFormat("yyyy-MM", Locale.getDefault()).parse(rawMonthYear) ?: Date()) }
             catch (_: Exception) { rawMonthYear }
         }
+        // The pace note under the Daily Breakdown: when this budget runs out at the average per day so far
+        // (or that it lasts the month), or when an income target is reached.
+        val budgetPaceNote = run {
+            val currentMonthKey = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
+            var runningTotal = 0.0
+            val crossedOnDay = if (limitDetail > 0) {
+                categoryTxs.sortedBy { it.timestamp }
+                    .firstOrNull { tx -> runningTotal += tx.amount; runningTotal >= limitDetail }
+                    ?.let { tx -> Calendar.getInstance().apply { timeInMillis = tx.timestamp }.get(Calendar.DAY_OF_MONTH) }
+            } else null
+            val dayFormat = SimpleDateFormat("d MMM", Locale.getDefault())
+            budgetPace(
+                isIncome = isIncomeCategoryDetail,
+                total = catSpendDetail,
+                limit = limitDetail,
+                day = dayOfMonth,
+                daysInMonth = daysInMonth,
+                isPastMonth = rawMonthYear < currentMonthKey,
+                isFutureMonth = rawMonthYear > currentMonthKey,
+                crossedOnDay = crossedOnDay,
+                dayLabel = { d -> dayFormat.format((calDetail.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, d) }.time) },
+                money = { v -> "₹${amtFmt.format(v)}" }
+            )
+        }
         var expandedBudgetNoteIds by remember { mutableStateOf<Set<Int>>(emptySet()) }
         var allBudgetNotesExpanded by remember { mutableStateOf(false) }
         var budgetTxOptionsFor by remember { mutableStateOf<TransactionEntry?>(null) }
@@ -7327,8 +7976,14 @@ fun BudgetsScreen(
             }
         }
 
+        // Closing it during the tour's details step moves the tour on, like the tip's Next.
+        val closeBudgetCategoryDetail = {
+            showBudgetCategoryDetailFor = null
+            if (tourStepIndex == TourStep.BUDGET_DETAILS.ordinal) viewModel.advanceTour(TourStep.entries.size)
+        }
+
         Dialog(
-            onDismissRequest = { showBudgetCategoryDetailFor = null },
+            onDismissRequest = closeBudgetCategoryDetail,
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
         ) {
             EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
@@ -7342,7 +7997,14 @@ fun BudgetsScreen(
                                 Spacer(Modifier.height(1.dp))
                                 Text("Period: $monthLabel", fontSize = 11.sp, color = c.textSecondary)
                             }
-                            IconButton(onClick = { showBudgetCategoryDetailFor = null }, modifier = Modifier.padding(end = 5.dp).size(36.dp).clip(RoundedCornerShape(10.dp)).background(c.text.copy(alpha = 0.07f))) {
+                            IconButton(
+                                onClick = closeBudgetCategoryDetail,
+                                modifier = Modifier
+                                    .padding(end = 5.dp)
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(c.text.copy(alpha = 0.07f))
+                            ) {
                                 Icon(Icons.Default.Close, contentDescription = "Close", tint = c.text, modifier = Modifier.size(18.dp))
                             }
                         }
@@ -7491,6 +8153,31 @@ fun BudgetsScreen(
                                         }
                                     }
                                 }
+                                TourTip(viewModel, TourStep.BUDGET_DETAILS)
+                            }
+                        }
+                        // ── Pace forecast ─────────────────────────────────────
+                        budgetPaceNote?.let { pace ->
+                            val paceColor = if (pace.warning) Color(0xFFFFA000) else c.income
+                            Surface(
+                                color = paceColor.copy(alpha = 0.10f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = if (c.isBorderless) null else BorderStroke(1.dp, paceColor.copy(alpha = 0.35f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        if (pace.warning) Icons.Default.Warning else Icons.Default.CheckCircle,
+                                        contentDescription = if (pace.warning) "Warning" else null,
+                                        tint = paceColor,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(pace.message, fontSize = 12.sp, color = c.text, lineHeight = 17.sp, modifier = Modifier.weight(1f))
+                                }
                             }
                         }
                         if (c.isBorderless && limitDetail > 0) HorizontalDivider(color = c.flatDivider)
@@ -7593,6 +8280,7 @@ fun BudgetsScreen(
             TransactionOptionsPopup(
                 tx = optTx,
                 customCategories = customCats,
+                amountFormat = amtFmt,
                 onDismiss = { budgetTxOptionsFor = null },
                 onDuplicate = { viewModel.duplicateTransaction(optTx) },
                 onEdit = { budgetTxForEdit = optTx },
@@ -7611,7 +8299,8 @@ fun BudgetsScreen(
                     ) { Text("Delete", fontWeight = FontWeight.Bold) }
                 },
                 dismissButton = { TextButton(onClick = { budgetTxForDeleteConfirm = null }) { Text("Cancel", color = c.text) } },
-                containerColor = c.surface
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg
             )
         }
         budgetTxForEdit?.let { editTx ->
@@ -7628,7 +8317,8 @@ fun BudgetsScreen(
                         ) { Text("Delete", fontWeight = FontWeight.Bold) }
                     },
                     dismissButton = { TextButton(onClick = { showBudgetEditDeleteConfirm = false }) { Text("Cancel", color = c.text) } },
-                    containerColor = c.surface
+                    modifier = Modifier.dialogOutline(c),
+                    containerColor = c.dialogBg
                 )
             } else {
                 EditTransactionDialog(
@@ -7857,7 +8547,7 @@ fun BudgetsScreen(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememberLazyListState()) {
+fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememberLazyListState(), isCurrentTab: Boolean = true) {
     val c = LocalAppColors.current
     val txs by viewModel.allTransactions.collectAsStateWithLifecycle()
     val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
@@ -7875,6 +8565,16 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     var showAddAccountDialog by remember { mutableStateOf(false) }
     var selectedAccountForEdit by remember { mutableStateOf<Account?>(null) }
     var showAccountCenterSettings by remember { mutableStateOf(false) }
+    // The tour opens Account Settings for its SMS blocklist step (a moment after this screen has
+    // settled, keeping it open while the tip shows) and closes it again afterwards.
+    val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+    val settingsTourStep = tourStepIndex == TourStep.SMS_BLOCKLIST.ordinal
+    val settingsTourOpen = rememberTourWindowOpen(viewModel, TourStep.SMS_BLOCKLIST)
+    var settingsOpenedByTour by remember { mutableStateOf(false) }
+    LaunchedEffect(settingsTourOpen) {
+        if (settingsTourOpen) showAccountCenterSettings = true else if (settingsOpenedByTour) showAccountCenterSettings = false
+        settingsOpenedByTour = settingsTourOpen
+    }
     var showAllAccountsInfo by remember { mutableStateOf(false) }
     // true = "Available" credit view, false = "Outstanding" — shared by the top summary box
     // and every Credit Card row so they always agree with the segmented toggle. Persisted so
@@ -7893,6 +8593,64 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
     val creditCardAccounts = activeAccounts.filter { it.type == "CREDIT_CARD" }
     val walletAccounts = activeAccounts.filter { it.type == "WALLET" }
     val cashAccounts = activeAccounts.filter { it.type == "CASH" }
+
+    // Cards without a credit limit can't show Available credit properly, so nudge the user to
+    // set one: once per app launch, and only while this tab is really on screen (the pager also
+    // composes it as a neighbouring page). A shared-limit card is covered when any card in its
+    // group has the limit (see ccAvailableAmt).
+    val ccGroupLimits = creditCardAccounts.groupBy { it.sharedLimitGroupId ?: it.id }.mapValues { (_, cards) -> cards.maxOf { it.creditLimit } }
+    val cardsWithoutLimit = creditCardAccounts.filter { (ccGroupLimits[it.sharedLimitGroupId ?: it.id] ?: 0.0) <= 0.0 }
+    var showCreditLimitPrompt by remember { mutableStateOf(false) }
+    LaunchedEffect(isCurrentTab, cardsWithoutLimit.isNotEmpty()) {
+        if (isCurrentTab && cardsWithoutLimit.isNotEmpty() && !viewModel.creditLimitPromptShown) {
+            viewModel.creditLimitPromptShown = true
+            showCreditLimitPrompt = true
+        }
+    }
+    if (showCreditLimitPrompt && cardsWithoutLimit.isNotEmpty()) {
+        val names = cardsWithoutLimit.map { it.name }
+        val namesText = if (names.size == 1) names[0] else names.dropLast(1).joinToString(", ") + " and " + names.last()
+        AlertDialog(
+            onDismissRequest = { showCreditLimitPrompt = false },
+            title = { Text(if (names.size == 1) "Set a credit limit" else "Set credit limits", fontWeight = FontWeight.Bold, color = c.text) },
+            text = {
+                Text(
+                    if (names.size == 1) {
+                        "$namesText doesn't have a credit limit yet. Set one so Available credit is shown correctly."
+                    } else {
+                        "$namesText don't have a credit limit yet. Set them so Available credit is shown correctly."
+                    },
+                    color = c.textSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showCreditLimitPrompt = false
+                        selectedAccountForEdit = cardsWithoutLimit.first()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Set now", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                Button(
+                    onClick = { showCreditLimitPrompt = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Later", fontWeight = FontWeight.Bold)
+                }
+            },
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg,
+            // No tonal elevation, so the dark theme doesn't tint the window blue (as in ModernDialogFrame).
+            tonalElevation = 0.dp
+        )
+    }
 
     // Single source of truth: the SAME `walletsBalances` figure Edit Account shows as
     // "Current Balance" (a negative balance = amount owed). Previously this tried to trust the
@@ -7967,6 +8725,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { showAccountCenterSettings = true }) {
                         Icon(Icons.Default.Settings, contentDescription = "Account Settings", tint = c.text)
+                        TourTip(viewModel, TourStep.ACCOUNT_SETTINGS)
                     }
                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         OutlinedButton(
@@ -7995,7 +8754,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     smsBlocklistPatterns = smsBlocklistPatterns,
                     blockedSmsAccountIds = blockedSmsAccountIds,
                     blockedAccountNames = blockedAccountNames,
-                    onDismiss = { showAccountCenterSettings = false }
+                    onDismiss = { if (!settingsTourStep) showAccountCenterSettings = false }
                 )
             }
             if (showAllAccountsInfo) {
@@ -8015,7 +8774,8 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                             Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
                         }
                     },
-                    containerColor = c.surface
+                    modifier = Modifier.dialogOutline(c),
+                    containerColor = c.dialogBg
                 )
             }
         }
@@ -8387,7 +9147,8 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                         Text("Got it", color = c.accent, fontWeight = FontWeight.Bold)
                     }
                 },
-                containerColor = c.surface
+                modifier = Modifier.dialogOutline(c),
+                containerColor = c.dialogBg
             )
         } else {
             LaunchedEffect(infoAccId) { showSharedLimitInfoFor = null }
@@ -9026,6 +9787,10 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
 // SCREEN 5 — SMS SCAN HUB
 // ═══════════════════════════════════════════════════════════════════════════
 
+/** Positions of the SMS Scan list's cards that the tour scrolls to (keep in step with the list below). */
+private const val SMS_SCAN_SCANNER_ITEM = 0
+private const val SMS_SCAN_MERCHANT_RULES_ITEM = 2
+
 /** SMS Scan tab — 100% on-device SMS parser for auto-tracking transactions.
  * Never uploads data; reads only verified bank/fintech SMS formats (-S/-T suffix).
  * Features:
@@ -9050,13 +9815,18 @@ fun AutoScanHubScreen(
     var manualSmsSender by remember { mutableStateOf("") }
     var manualSmsBody by remember { mutableStateOf("") }
     var customPatternInput by remember { mutableStateOf("") }
-    val forcePatternOptions = listOf("debited", "credited", "spent", "paid", "received", "sent", "upi", "card", "txn", "account", "salary")
+    val forcePatternOptions = listOf(
+        "debited", "credited", "spent", "paid", "received", "sent",
+        "deducted", "withdrawn", "deposited", "charged", "refund", "transfer",
+        "upi", "card", "wallet"
+    )
     val suggestedForcePatterns = remember(manualSmsBody) {
         val lowerBody = manualSmsBody.lowercase()
         forcePatternOptions.filter { lowerBody.contains(it) }
     }
-    // Default: only strict transactional verbs. "upi" and "card" are opt-in (too broad on their own).
-    val defaultSelectedPatterns = setOf("debited", "credited", "spent", "paid", "received", "sent", "txn", "account", "salary")
+    // Default: only strict transactional verbs. "refund", "transfer", "upi", "card" and "wallet" are opt-in
+    // (too broad on their own; a wallet SMS is only imported by these rules when a picked key matches it).
+    val defaultSelectedPatterns = setOf("debited", "credited", "spent", "paid", "received", "sent", "deducted", "withdrawn", "deposited", "charged")
     var selectedForcePatterns by remember { mutableStateOf(defaultSelectedPatterns) }
     var customPatterns by remember { mutableStateOf(emptyList<String>()) }
     // 1 = this month only, 2 = last + this month, 3 = last 3 months (calendar start-of-month boundaries)
@@ -9070,6 +9840,10 @@ fun AutoScanHubScreen(
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED)
     }
     val hasSmsPermissions = hasReadSmsPermission && hasReceiveSmsPermission
+    // The first-run permission request (after the consent screen) hands over to the guided tour
+    // on Records once it's answered; if denied, after the "SMS Permission Needed" prompt closes.
+    var firstRunPermissionAsked by remember { mutableStateOf(false) }
+    var startTourAfterPrompt by remember { mutableStateOf(false) }
     val requestSmsLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
@@ -9079,39 +9853,71 @@ fun AutoScanHubScreen(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
         if (hasReadSmsPermission) {
             Toast.makeText(context, "SMS access enabled. Tap \"Scan Inbox\" to import messages.", Toast.LENGTH_LONG).show()
+            if (firstRunPermissionAsked) viewModel.startTourIfPending()
         } else {
             // Denied (or the system silently no-op'd, e.g. a restricted-settings block on
             // sideloaded apps) — offer a direct path to the app's Settings page instead of
             // just a Toast the user can't act on.
             showSmsPermissionSettingsPrompt = true
+            startTourAfterPrompt = firstRunPermissionAsked
         }
+        firstRunPermissionAsked = false
     }
     // Wrapping the actual .launch() call: some devices/OS versions throw synchronously here
     // (e.g. a restricted-settings block, or a transient Activity/window state issue) instead
     // of just returning a denial through the normal callback — previously unguarded, that
     // crashed the whole app the instant this button was tapped.
-    fun safeRequestSmsPermission() {
+    fun safeRequestSmsPermission(
+        permissions: Array<String> = arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS)
+    ) {
         try {
-            requestSmsLauncher.launch(arrayOf(Manifest.permission.READ_SMS, Manifest.permission.RECEIVE_SMS))
+            requestSmsLauncher.launch(permissions)
         } catch (e: Throwable) {
             Toast.makeText(context, "Couldn't open the permission dialog: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+            if (firstRunPermissionAsked) {
+                firstRunPermissionAsked = false
+                viewModel.startTourIfPending()
+            }
         }
     }
     // Auto-launch the SMS permission request once, right after the user agrees to the
     // first-run consent screen — so they land here already mid-flow instead of having to
-    // find and tap "Enable Auto-Import" themselves.
+    // find and tap "Enable Auto-Import" themselves. The notification permission (Android 13+)
+    // is asked in the same request, so the two dialogs follow each other.
     LaunchedEffect(autoRequestSmsPermission) {
         if (autoRequestSmsPermission) {
-            if (!hasSmsPermissions) {
-                safeRequestSmsPermission()
+            val missing = buildList {
+                if (!hasSmsPermissions) {
+                    add(Manifest.permission.READ_SMS)
+                    add(Manifest.permission.RECEIVE_SMS)
+                }
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    add(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            }
+            if (missing.isNotEmpty()) {
+                firstRunPermissionAsked = true
+                safeRequestSmsPermission(missing.toTypedArray())
+            } else {
+                viewModel.startTourIfPending()
             }
             onAutoRequestConsumed()
         }
     }
+    fun closePermissionPrompt() {
+        showSmsPermissionSettingsPrompt = false
+        if (startTourAfterPrompt) {
+            startTourAfterPrompt = false
+            viewModel.startTourIfPending()
+        }
+    }
     if (showSmsPermissionSettingsPrompt) {
         AlertDialog(
-            onDismissRequest = { showSmsPermissionSettingsPrompt = false },
-            containerColor = c.surface,
+            onDismissRequest = { closePermissionPrompt() },
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg,
             title = { Text("SMS Permission Needed", fontWeight = FontWeight.Bold, color = c.text) },
             text = {
                 Text(
@@ -9124,7 +9930,7 @@ fun AutoScanHubScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        showSmsPermissionSettingsPrompt = false
+                        closePermissionPrompt()
                         val intent = android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                             data = android.net.Uri.fromParts("package", context.packageName, null)
                         }
@@ -9134,7 +9940,7 @@ fun AutoScanHubScreen(
                 ) { Text("Open Settings", fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
-                TextButton(onClick = { showSmsPermissionSettingsPrompt = false }) { Text("Not now", color = c.textSecondary) }
+                TextButton(onClick = { closePermissionPrompt() }) { Text("Not now", color = c.textSecondary) }
             }
         )
     }
@@ -9142,14 +9948,23 @@ fun AutoScanHubScreen(
     val customCatsForMerchant by viewModel.allCustomCategories.collectAsStateWithLifecycle()
     // Build via CategoryResolver.getAll so custom overrides of standard categories appear only
     // once (with the correct display name), not as both a standard entry AND a custom entry.
+    // Expense categories first, then income ones — a rule can target either; an income rule only
+    // ever re-categorizes incoming money (see applyMerchantRulesToCategory).
     val allMerchantCategoryOptions = remember(customCatsForMerchant) {
         CategoryResolver.getAll(customCatsForMerchant)
-            .filter { it.type == "EXPENSE" }
-            .sortedBy { it.displayName }
+            .filter { it.type == "EXPENSE" || it.type == "INCOME" }
+            .sortedWith(compareBy({ if (it.type == "INCOME") 1 else 0 }, { it.displayName }))
     }
     var merchantPatternInput by remember { mutableStateOf("") }
     var merchantCategoryInput by remember { mutableStateOf("") }
+    var merchantCategoryTypeInput by remember { mutableStateOf("EXPENSE") }
     var merchantCategoryDropdownExpanded by remember { mutableStateOf(false) }
+    // How far back "Re-apply rules" reaches, in months (null = all records).
+    var reapplyMonths by rememberSaveable { mutableStateOf<Int?>(1) }
+    var showReapplyRangeMenu by remember { mutableStateOf(false) }
+    // How the active merchant rules are listed: grouped by "CATEGORY", A–Z by "MERCHANT", or "NEWEST" first.
+    // Saved in the settings, so it stays as picked after leaving the screen or restarting the app.
+    val rulesSort by viewModel.merchantRulesSort.collectAsStateWithLifecycle()
     // Secret tap counter for the security badge icon
     val parserKeyRulesVisible by viewModel.parserKeyRulesVisible.collectAsStateWithLifecycle()
     val parserExclusionVisible by viewModel.parserExclusionVisible.collectAsStateWithLifecycle()
@@ -9164,193 +9979,205 @@ fun AutoScanHubScreen(
         contentPadding = if (c.isBorderless) PaddingValues(horizontal = 6.dp, vertical = 4.dp) else PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // ── Offline SMS scanner: permission, scan range and the scan buttons ────
+        // (No screen title above it: like the other tabs, this screen starts with its first card.)
         item {
-            Text(
-                text = "SMS Automatic Tracking",
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-                color = c.text
-            )
-        }
-
-        // Device Scan Action panel
-        item {
+            // Scanning SMS is a Pro feature: without Pro the card is dimmed, with a PRO lock that opens the Pro page.
+            ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
             Surface(
-                color = c.cardBg,
-                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
+                color = if (c.isBorderless) Color.Transparent else c.cardBg,
+                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
                 border = if (c.isBorderless) null else BorderStroke(1.dp, c.accent.copy(0.45f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        imageVector = Icons.Default.Security,
-                        contentDescription = "Security badge",
-                        tint = c.accent,
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clickable(indication = null,
-                                interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }) {
-                                secIconTapCount++
-                                secIconTapJob?.cancel()
-                                secIconTapJob = secIconTapScope.launch {
-                                    kotlinx.coroutines.delay(1200)
-                                    when {
-                                        secIconTapCount >= 3 -> {
-                                            if (!parserExclusionVisible) {
-                                                viewModel.setParserExclusionVisible(true)
-                                                Toast.makeText(context, "\uD83D\uDD13 Parser exclusion rules unlocked", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                Toast.makeText(context, "Exclusion rules already visible", Toast.LENGTH_SHORT).show()
+                Column(
+                    modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 8.dp) else PaddingValues(16.dp)),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    // Centered, as before: the shield on top, then the name, its tagline and what it does.
+                    Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                        // The shield, on its own (no tile behind it): three quick taps show the parser exclusion
+                        // rules, two hide them.
+                        Icon(
+                            Icons.Default.Security,
+                            contentDescription = "Security badge",
+                            tint = c.accent,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                                ) {
+                                    secIconTapCount++
+                                    secIconTapJob?.cancel()
+                                    secIconTapJob = secIconTapScope.launch {
+                                        kotlinx.coroutines.delay(1200)
+                                        when {
+                                            secIconTapCount >= 3 -> {
+                                                if (!parserExclusionVisible) {
+                                                    viewModel.setParserExclusionVisible(true)
+                                                    Toast.makeText(context, "\uD83D\uDD13 Parser exclusion rules unlocked", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    Toast.makeText(context, "Exclusion rules already visible", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                            secIconTapCount == 2 -> {
+                                                if (parserExclusionVisible) {
+                                                    viewModel.setParserExclusionVisible(false)
+                                                    Toast.makeText(context, "\uD83D\uDD12 Parser exclusion rules hidden", Toast.LENGTH_SHORT).show()
+                                                }
                                             }
                                         }
-                                        secIconTapCount == 2 -> {
-                                            if (parserExclusionVisible) {
-                                                viewModel.setParserExclusionVisible(false)
-                                                Toast.makeText(context, "\uD83D\uDD12 Parser exclusion rules hidden", Toast.LENGTH_SHORT).show()
-                                            }
-                                        }
+                                        secIconTapCount = 0
                                     }
-                                    secIconTapCount = 0
                                 }
-                            }
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Secure Offline Automated Scanner", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        "Messages are parsed 100% on-device using offline pattern matching — no internet connection is used, no data is uploaded, and your financial information never leaves your phone.",
-                        fontSize = 11.sp,
-                        color = c.textSecondary,
-                        textAlign = TextAlign.Center
-                    )
-
-                    Spacer(modifier = Modifier.height(18.dp))
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text("Offline SMS Scanner", fontWeight = FontWeight.Bold, fontSize = 21.sp, color = c.text, textAlign = TextAlign.Center)
+                        Text(
+                            "Secure · automated · private",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.sp,
+                            color = c.accent,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        // Same text style as the Parser Key Rules notes.
+                        Text(
+                            "Messages are parsed 100% on this phone using offline pattern matching. No internet connection is used, " +
+                                "nothing is uploaded, and your financial information never leaves your device.",
+                            fontSize = 11.sp,
+                            color = c.textSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    // SMS permission, on a line of its own so it never crowds the title.
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Permission Status", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.text)
-                        Surface(
-                            color = if (hasSmsPermissions) c.income.copy(alpha = 0.15f) else c.expense.copy(alpha = 0.15f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            ShrinkingSingleLineText(
-                                text = if (hasSmsPermissions) "GRANTED" else "REQUIRED",
-                                color = if (hasSmsPermissions) c.income else c.expense,
-                                initialFontSize = 10f,
-                                minFontSize = 7f,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                fontWeight = FontWeight.Bold
+                        Text("SMS PERMISSION", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = c.textSecondary)
+                        val permissionColor = if (hasSmsPermissions) c.income else c.expense
+                        Surface(color = permissionColor.copy(alpha = 0.15f), shape = RoundedCornerShape(8.dp)) {
+                            Text(
+                                if (hasSmsPermissions) "ALLOWED" else "REQUIRED",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.5.sp,
+                                color = permissionColor,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
-
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    // Scan range selector
-                    Text("Scan Range", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.text, modifier = Modifier.fillMaxWidth())
-                    Spacer(modifier = Modifier.height(8.dp))
-                    val scanRangeOptions = listOf(1 to "This Month", 2 to "Last 2 Months", 3 to "Last 3 Months")
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        scanRangeOptions.forEach { (months, label) ->
-                            val selected = smsScanMonthsBack == months
-                            Surface(
-                                onClick = { viewModel.setSmsScanMonthsBack(months) },
-                                color = if (selected) c.accent.copy(alpha = 0.15f) else c.surfaceVariant,
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (selected) c.accent else c.border),
-                                modifier = Modifier.weight(1f)
-                            ) {
+                    // Scan range: a pill toggle, like the other choices of this kind.
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("SCAN RANGE", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = c.textSecondary)
+                        Surface(
+                            color = c.panelBg,
+                            shape = RoundedCornerShape(percent = 50),
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row {
+                                listOf(1 to "This month", 2 to "Last 2 months", 3 to "Last 3 months").forEach { (months, label) ->
+                                    val selected = smsScanMonthsBack == months
+                                    Text(
+                                        label,
+                                        color = if (selected) c.bg else c.textSecondary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(if (selected) c.accent else Color.Transparent)
+                                            .clickable { viewModel.setSmsScanMonthsBack(months) }
+                                            .padding(vertical = 9.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (hasReadSmsPermission) {
+                                    viewModel.scanDeviceSmsInbox(context, smsScanMonthsBack)
+                                } else {
+                                    safeRequestSmsPermission()
+                                }
+                            },
+                            enabled = !isSmsParsing,
+                            colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("scan_device_sms_button")
+                        ) {
+                            if (isSmsParsing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = c.bg,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                ShrinkingSingleLineText("Scanning…", c.bg, 14f, 9f, Modifier, FontWeight.Bold, TextAlign.Center)
+                            } else {
+                                Icon(Icons.Default.Sms, contentDescription = null, tint = c.bg, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
                                 ShrinkingSingleLineText(
-                                    text = label,
-                                    color = if (selected) c.accent else c.text,
-                                    initialFontSize = 11f,
-                                    minFontSize = 7f,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 8.dp),
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                    text = if (hasReadSmsPermission) "Scan Inbox" else "Enable Auto-Import",
+                                    color = c.bg,
+                                    initialFontSize = 14f,
+                                    minFontSize = 9f,
+                                    modifier = Modifier,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                        // Scan Wallets button (PF tracking removed)
+                        OutlinedButton(
+                            onClick = {
+                                if (hasReadSmsPermission) {
+                                    viewModel.scanWalletsPfInbox(context, smsScanMonthsBack)
+                                } else {
+                                    safeRequestSmsPermission()
+                                }
+                            },
+                            enabled = !isWalletPfScanning,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = if (isWalletPfScanning) 0.3f else 0.6f)),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth().height(44.dp)
+                        ) {
+                            if (isWalletPfScanning) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.accent, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                ShrinkingSingleLineText("Scanning…", c.accent, 14f, 9f, Modifier, FontWeight.SemiBold, TextAlign.Center)
+                            } else {
+                                Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                ShrinkingSingleLineText(
+                                    text = if (hasReadSmsPermission) "Scan Wallets" else "Enable Auto-Import",
+                                    color = c.accent,
+                                    initialFontSize = 14f,
+                                    minFontSize = 9f,
+                                    modifier = Modifier,
+                                    fontWeight = FontWeight.SemiBold,
                                     textAlign = TextAlign.Center
                                 )
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Button(
-                        onClick = {
-                            if (hasReadSmsPermission) {
-                                viewModel.scanDeviceSmsInbox(context, smsScanMonthsBack)
-                            } else {
-                                safeRequestSmsPermission()
-                            }
-                        },
-                        enabled = !isSmsParsing,
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("scan_device_sms_button")
-                    ) {
-                        if (isSmsParsing) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                color = c.bg,
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            ShrinkingSingleLineText("Scanning…", c.bg, 14f, 9f, Modifier, FontWeight.Bold, TextAlign.Center)
-                        } else {
-                            Icon(Icons.Default.Sms, contentDescription = null, tint = c.bg, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            ShrinkingSingleLineText(
-                                text = if (hasReadSmsPermission) "Scan Inbox" else "Enable Auto-Import",
-                                color = c.bg,
-                                initialFontSize = 14f,
-                                minFontSize = 9f,
-                                modifier = Modifier,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    // Scan Wallets button (PF tracking removed)
-                    OutlinedButton(
-                        onClick = {
-                            if (hasReadSmsPermission) {
-                                viewModel.scanWalletsPfInbox(context, smsScanMonthsBack)
-                            } else {
-                                safeRequestSmsPermission()
-                            }
-                        },
-                        enabled = !isWalletPfScanning,
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
-                        border = BorderStroke(1.dp, c.accent.copy(alpha = if (isWalletPfScanning) 0.3f else 0.6f)),
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth().height(44.dp)
-                    ) {
-                        if (isWalletPfScanning) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), color = c.accent, strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                            ShrinkingSingleLineText("Scanning…", c.accent, 14f, 9f, Modifier, FontWeight.SemiBold, TextAlign.Center)
-                        } else {
-                            Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            ShrinkingSingleLineText(
-                                text = if (hasReadSmsPermission) "Scan Wallets" else "Enable Auto-Import",
-                                color = c.accent,
-                                initialFontSize = 14f,
-                                minFontSize = 9f,
-                                modifier = Modifier,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
                 }
             }
+            } // end ProGate (scanner)
         }
         // Manual pasted SMS analyzer — shown only when Parser Key Rules are unlocked
         // Parser Key Rules — always visible (no unlock needed)
@@ -9596,24 +10423,43 @@ fun AutoScanHubScreen(
         item {
             if (c.isBorderless) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 1.dp else 1.5.dp)
             ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = c.cardBg),
-                border = if (c.isBorderless) null else BorderStroke(1.dp, Color(0xFF7C4DFF).copy(alpha = 0.4f)),
+            val rulesPurple = Color(0xFF7C4DFF)
+            Surface(
+                color = if (c.isBorderless) Color.Transparent else c.cardBg,
+                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+                border = if (c.isBorderless) null else BorderStroke(1.dp, rulesPurple.copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.Category, contentDescription = null, tint = Color(0xFF7C4DFF), modifier = Modifier.size(20.dp))
-                        Text("Merchant → Category Rules", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text)
+                Column(
+                    modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 8.dp) else PaddingValues(16.dp)),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .background(rulesPurple.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+                                .border(1.dp, rulesPurple.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Category, contentDescription = null, tint = rulesPurple, modifier = Modifier.size(22.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Merchant → Category Rules", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text)
+                            Text("Auto-file SMS by merchant", fontSize = 11.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            // Above the card, so the rules box itself stays in view; after the screen has
+                            // slid in and scrolled down to it.
+                            TourTip(viewModel, TourStep.MERCHANT_RULES, preferAbove = true, appearDelayMs = 700)
+                        }
                     }
                     Text(
-                        "Map payee/merchant names to categories. Supports wildcards:\n" +
-                        "  gmart*    →  starts with\n" +
-                        "  *paytm*   →  contains\n" +
-                        "  *nova     →  ends with\n" +
-                        "  (no *)    →  contains (same as *text*)\n" +
-                        "Rules here override built-in categorization.",
-                        fontSize = 10.sp, color = c.textSecondary, lineHeight = 16.sp
+                        "Map merchant names to a category. A matching merchant's SMS is filed under it, ahead of the built-in categories:\n" +
+                            "  gmart*  →  starts with \"gmart\"\n" +
+                            "  *paytm*  →  contains \"paytm\"\n" +
+                            "  *nova  →  ends with \"nova\"\n" +
+                            "Without *, a pattern matches anywhere in the name.",
+                        fontSize = 11.sp,
+                        color = c.textSecondary
                     )
 
                     // Input row
@@ -9624,7 +10470,7 @@ fun AutoScanHubScreen(
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedTextColor = c.text, unfocusedTextColor = c.text,
-                            focusedBorderColor = Color(0xFF7C4DFF), unfocusedBorderColor = Color(0xFF2D3748),
+                            focusedBorderColor = Color(0xFF7C4DFF), unfocusedBorderColor = c.border,
                             focusedLabelColor = Color(0xFF7C4DFF), unfocusedLabelColor = c.textSecondary
                         ),
                         modifier = Modifier.fillMaxWidth()
@@ -9632,8 +10478,8 @@ fun AutoScanHubScreen(
 
                     // Category picker — OutlinedTextField style with icon + dropdown
                     Box(modifier = Modifier.fillMaxWidth()) {
-                        val selectedResolved = remember(merchantCategoryInput, allMerchantCategoryOptions) {
-                            allMerchantCategoryOptions.firstOrNull { it.name == merchantCategoryInput }
+                        val selectedResolved = remember(merchantCategoryInput, merchantCategoryTypeInput, allMerchantCategoryOptions) {
+                            allMerchantCategoryOptions.firstOrNull { it.name == merchantCategoryInput && it.type == merchantCategoryTypeInput }
                         }
                         OutlinedTextField(
                             value = selectedResolved?.displayName ?: "",
@@ -9652,9 +10498,9 @@ fun AutoScanHubScreen(
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedTextColor = c.text, unfocusedTextColor = c.text,
-                                focusedBorderColor = Color(0xFF7C4DFF), unfocusedBorderColor = Color(0xFF2D3748),
+                                focusedBorderColor = Color(0xFF7C4DFF), unfocusedBorderColor = c.border,
                                 focusedLabelColor = Color(0xFF7C4DFF), unfocusedLabelColor = c.textSecondary,
-                                disabledTextColor = c.text, disabledBorderColor = Color(0xFF2D3748),
+                                disabledTextColor = c.text, disabledBorderColor = c.border,
                                 disabledLabelColor = c.textSecondary,
                                 disabledLeadingIconColor = selectedResolved?.color ?: c.textSecondary,
                                 disabledTrailingIconColor = Color(0xFF7C4DFF)
@@ -9673,8 +10519,18 @@ fun AutoScanHubScreen(
                             shadowElevation = 10.dp,
                             modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp)
                         ) {
-                            allMerchantCategoryOptions.forEach { cat ->
-                                val isSelected = cat.name == merchantCategoryInput
+                            allMerchantCategoryOptions.forEachIndexed { optIdx, cat ->
+                                if (optIdx == 0 || allMerchantCategoryOptions[optIdx - 1].type != cat.type) {
+                                    Text(
+                                        if (cat.type == "INCOME") "INCOME CATEGORIES" else "EXPENSE CATEGORIES",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.8.sp,
+                                        color = if (cat.type == "INCOME") c.income else c.expense,
+                                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = if (optIdx == 0) 4.dp else 10.dp, bottom = 2.dp)
+                                    )
+                                }
+                                val isSelected = cat.name == merchantCategoryInput && cat.type == merchantCategoryTypeInput
                                 DropdownMenuItem(
                                     text = {
                                         Row(
@@ -9690,7 +10546,11 @@ fun AutoScanHubScreen(
                                                 tint = Color(0xFF7C4DFF), modifier = Modifier.size(14.dp))
                                         }
                                     },
-                                    onClick = { merchantCategoryInput = cat.name; merchantCategoryDropdownExpanded = false }
+                                    onClick = {
+                                        merchantCategoryInput = cat.name
+                                        merchantCategoryTypeInput = cat.type
+                                        merchantCategoryDropdownExpanded = false
+                                    }
                                 )
                             }
                         }
@@ -9700,13 +10560,14 @@ fun AutoScanHubScreen(
                     Button(
                         onClick = {
                             if (merchantPatternInput.isNotBlank() && merchantCategoryInput.isNotBlank()) {
-                                viewModel.addMerchantCategoryRule(merchantPatternInput.trim(), merchantCategoryInput.trim())
+                                viewModel.addMerchantCategoryRule(merchantPatternInput.trim(), merchantCategoryInput.trim(), merchantCategoryTypeInput)
                                 merchantPatternInput = ""
                                 merchantCategoryInput = ""
+                                merchantCategoryTypeInput = "EXPENSE"
                             }
                         },
                         enabled = merchantPatternInput.isNotBlank() && merchantCategoryInput.isNotBlank(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C4DFF), contentColor = c.text),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7C4DFF), contentColor = Color.White),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth().height(44.dp)
                     ) {
@@ -9715,42 +10576,233 @@ fun AutoScanHubScreen(
                         Text("Add Rule", fontWeight = FontWeight.Bold)
                     }
 
-                    // Existing rules list
+                    // Existing rules: grouped by category (the default), A–Z by merchant, or newest first.
                     if (merchantRules.isNotEmpty()) {
                         HorizontalDivider(color = c.divider)
-                        Text("Active Rules (${merchantRules.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
-                        Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                            merchantRules.forEachIndexed { idx, (pattern, category) ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(pattern, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.accent, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                                        Text("→", fontSize = 11.sp, color = c.textTertiary, modifier = Modifier.padding(horizontal = 6.dp))
-                                        Text(category, fontSize = 12.sp, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    }
-                                    IconButton(
-                                        onClick = { viewModel.removeMerchantCategoryRule(pattern) },
-                                        modifier = Modifier.size(28.dp)
-                                    ) {
-                                        Icon(Icons.Default.Close, contentDescription = "Remove", tint = c.expense, modifier = Modifier.size(14.dp))
+                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "ACTIVE RULES (${merchantRules.size})",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                color = c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(color = c.panelBg, shape = RoundedCornerShape(percent = 50), border = BorderStroke(1.dp, c.border)) {
+                                Row {
+                                    listOf("CATEGORY" to "Category", "MERCHANT" to "Merchant", "NEWEST" to "Newest").forEach { (key, label) ->
+                                        val selected = rulesSort == key
+                                        Text(
+                                            label,
+                                            color = if (selected) Color.White else c.textSecondary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(percent = 50))
+                                                .background(if (selected) rulesPurple else Color.Transparent)
+                                                .clickable { viewModel.setMerchantRulesSort(key) }
+                                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        )
                                     }
                                 }
-                                if (idx < merchantRules.lastIndex) HorizontalDivider(color = c.divider, thickness = 0.5.dp)
+                            }
+                        }
+                        // Each rule with its category's own name, icon and color.
+                        val rulesWithCategory = merchantRules.map { rule ->
+                            rule to (
+                                allMerchantCategoryOptions.firstOrNull { it.name.equals(rule.category, ignoreCase = true) && it.type == rule.type }
+                                    ?: CategoryResolver.resolve(rule.category, customCatsForMerchant)
+                                )
+                        }
+                        Column {
+                            if (rulesSort == "CATEGORY") {
+                                rulesWithCategory
+                                    .groupBy { (rule, cat) -> rule.type to cat.displayName }
+                                    .entries
+                                    .sortedWith(compareBy({ if (it.key.first == "INCOME") 1 else 0 }, { it.key.second.lowercase() }))
+                                    .forEachIndexed { groupIdx, (key, group) ->
+                                        val cat = group.first().second
+                                        if (groupIdx > 0) HorizontalDivider(color = c.divider, modifier = Modifier.padding(vertical = 4.dp))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier.size(24.dp).background(cat.color.copy(alpha = 0.16f), CircleShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(14.dp))
+                                            }
+                                            Text(
+                                                cat.displayName,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = c.text,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (key.first == "INCOME") {
+                                                Text(
+                                                    "INCOME",
+                                                    fontSize = 8.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = c.income,
+                                                    modifier = Modifier
+                                                        .background(c.income.copy(alpha = 0.15f), RoundedCornerShape(4.dp))
+                                                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                            Text("${group.size}", fontSize = 10.sp, color = c.textTertiary)
+                                        }
+                                        group.sortedBy { it.first.pattern.lowercase() }.forEach { (rule, _) ->
+                                            Row(modifier = Modifier.fillMaxWidth().padding(start = 32.dp), verticalAlignment = Alignment.CenterVertically) {
+                                                Text(
+                                                    rule.pattern,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = c.accent,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(
+                                                    onClick = { viewModel.removeMerchantCategoryRule(rule.pattern, rule.type) },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(Icons.Default.Close, contentDescription = "Remove", tint = c.expense, modifier = Modifier.size(14.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                            } else {
+                                val ordered = if (rulesSort == "MERCHANT") {
+                                    rulesWithCategory.sortedBy { it.first.pattern.lowercase() }
+                                } else {
+                                    rulesWithCategory.asReversed()
+                                }
+                                ordered.forEachIndexed { idx, (rule, cat) ->
+                                    if (idx > 0) HorizontalDivider(color = c.divider, thickness = 0.5.dp)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            rule.pattern,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = c.accent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(color = cat.color.copy(alpha = 0.12f), shape = RoundedCornerShape(6.dp)) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(12.dp))
+                                                Text(
+                                                    cat.displayName,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = cat.color,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.widthIn(max = 120.dp)
+                                                )
+                                            }
+                                        }
+                                        if (rule.type == "INCOME") {
+                                            Text(
+                                                "INCOME",
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = c.income,
+                                                modifier = Modifier
+                                                    .background(c.income.copy(alpha = 0.15f), RoundedCornerShape(4.dp))
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.removeMerchantCategoryRule(rule.pattern, rule.type) },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "Remove", tint = c.expense, modifier = Modifier.size(14.dp))
+                                        }
+                                    }
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
-                        // Re-apply to existing records
-                        OutlinedButton(
-                            onClick = { viewModel.reapplyMerchantRulesToExisting() },
-                            border = BorderStroke(1.dp, Color(0xFFFF9800)),
-                            shape = RoundedCornerShape(12.dp),
+                        // Re-apply to existing records from the period picked next to it
+                        val reapplyOrange = Color(0xFFFF9800)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, tint = Color(0xFFFF9800), modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("Re-apply Rules to All Existing Records", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFF9800))
+                            OutlinedButton(
+                                onClick = { viewModel.reapplyMerchantRulesToExisting(reapplyMonths) },
+                                border = BorderStroke(1.dp, reapplyOrange),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = reapplyOrange, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Re-apply rules", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = reapplyOrange, maxLines = 1)
+                            }
+                            Box {
+                                OutlinedButton(
+                                    onClick = { showReapplyRangeMenu = true },
+                                    border = BorderStroke(1.dp, reapplyOrange),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(start = 14.dp, end = 8.dp)
+                                ) {
+                                    Text(reapplyMonths?.let { "${it}M" } ?: "All", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = reapplyOrange)
+                                    Icon(
+                                        Icons.Default.ExpandMore, contentDescription = "Re-apply period",
+                                        tint = reapplyOrange, modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showReapplyRangeMenu,
+                                    onDismissRequest = { showReapplyRangeMenu = false },
+                                    shape = RoundedCornerShape(16.dp),
+                                    containerColor = c.surfaceVariant,
+                                    shadowElevation = 10.dp
+                                ) {
+                                    listOf(1 to "Last month", 3 to "Last 3 months", 6 to "Last 6 months", null to "All records").forEach { (months, label) ->
+                                        val selected = reapplyMonths == months
+                                        DropdownMenuItem(
+                                            text = {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text(
+                                                        label, fontSize = 13.sp, modifier = Modifier.weight(1f),
+                                                        color = if (selected) reapplyOrange else c.text,
+                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal
+                                                    )
+                                                    if (selected) Icon(
+                                                        Icons.Default.Check, contentDescription = null,
+                                                        tint = reapplyOrange, modifier = Modifier.size(14.dp)
+                                                    )
+                                                }
+                                            },
+                                            onClick = { reapplyMonths = months; showReapplyRangeMenu = false }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -10726,12 +11778,12 @@ private fun FullScreenEditorDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.surface) {
+        Surface(modifier = Modifier.fillMaxSize(), color = c.dialogBg) {
             // safeDrawingPadding on the column handles ALL insets (status bar, nav bar,
             // display cutout) in a single modifier, preventing double-counting and
             // avoiding lateral shifts in landscape mode.
             Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
-                Surface(shadowElevation = 4.dp, color = c.surface) {
+                Surface(shadowElevation = 4.dp, color = c.dialogBg) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -10797,7 +11849,8 @@ private fun AdaptiveEditorDialog(
                     .fillMaxWidth(0.94f)
                     .widthIn(max = 520.dp)
                     .heightIn(max = maxHeight * 0.90f),
-                color = c.surface,
+                color = c.dialogBg,
+                border = c.dialogOutline?.let { BorderStroke(1.dp, it) },
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column {
@@ -10844,11 +11897,13 @@ private fun AdaptiveEditorDialog(
 /** Small popup shown when a transaction row is tapped in a full-screen detail dialog
  * (Account Details, Category Details) — offers Duplicate / Edit / Delete instead of
  * jumping straight into editing. Edit/Delete are wired by the caller via [onEdit]/[onDelete]
- * so each screen can reuse its own existing EditTransactionDialog + delete-confirm flow. */
+ * so each screen can reuse its own existing EditTransactionDialog + delete-confirm flow.
+ * [amountFormat] is the caller's ₹-less amount format, so the amount matches its window. */
 @Composable
 fun TransactionOptionsPopup(
     tx: TransactionEntry,
     customCategories: List<CustomCategory>,
+    amountFormat: DecimalFormat,
     onDismiss: () -> Unit,
     onDuplicate: () -> Unit,
     onEdit: () -> Unit,
@@ -10870,10 +11925,14 @@ fun TransactionOptionsPopup(
     }
     val amountSign = when { isTransfer -> "\u21c4 "; tx.type == "INCOME" -> "+"; tx.type == "EXPENSE" -> "-"; else -> "" }
     val userNote = userNoteFrom(tx.note)
-    val popupAmtFmt = remember { java.text.DecimalFormat("#,##0.00") }
 
     Dialog(onDismissRequest = onDismiss) {
-        Surface(shape = RoundedCornerShape(20.dp), color = c.surface, modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            color = c.dialogBg,
+            border = c.dialogOutline?.let { BorderStroke(1.dp, it) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
             Column(modifier = Modifier.padding(vertical = 8.dp)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -10893,7 +11952,10 @@ fun TransactionOptionsPopup(
                         )
                     }
                     Column(horizontalAlignment = Alignment.End) {
-                        AmountText("$amountSign\u20b9${popupAmtFmt.format(tx.amount)}", fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = amountColor, maxLines = 1)
+                        AmountText(
+                            "$amountSign\u20b9${amountFormat.format(tx.amount)}",
+                            fontSize = 16.sp, fontWeight = FontWeight.ExtraBold, color = amountColor, maxLines = 1
+                        )
                         Spacer(Modifier.height(2.dp))
                         Text(SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(tx.timestamp)), fontSize = 10.sp, color = c.textSecondary, maxLines = 1)
                     }
@@ -11419,6 +12481,11 @@ private fun PickerButton(
     }
 }
 
+/** Outline for an AlertDialog drawn in the page color (see [AppColors.dialogOutline]); the 28dp
+ *  corners match AlertDialog's default (extra large) shape. No outline in themes that don't need one. */
+private fun Modifier.dialogOutline(c: AppColors): Modifier =
+    c.dialogOutline?.let { border(1.dp, it, RoundedCornerShape(28.dp)) } ?: this
+
 @Composable
 private fun ModernDialogFrame(
     title: String,
@@ -11444,8 +12511,12 @@ private fun ModernDialogFrame(
         ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
-                color = c.surface,
-                tonalElevation = 6.dp,
+                // The theme's pop-up color (the page background in Dark, not the navy surface) with
+                // its outline, and no tonal elevation: Material 3 tints a surface equal to its scheme
+                // surface with the primary color. The shadow keeps the depth.
+                color = c.dialogBg,
+                border = c.dialogOutline?.let { BorderStroke(1.dp, it) },
+                tonalElevation = 0.dp,
                 shadowElevation = 12.dp,
                 modifier = Modifier
                     .fillMaxWidth(0.92f)
@@ -12155,7 +13226,8 @@ fun ExportCsvDialog(
             shape = RoundedCornerShape(12.dp)
         ) {
             Text(
-                text = "Includes month-wise transactions, category color breakdown, carry over balance, monthly total, and grand total.",
+                text = "Includes month-wise transactions, category color breakdown, carry over balance, monthly net, closing balance, " +
+                    "and your Upcoming bills & income (planned and completed).",
                 fontSize = 10.sp,
                 color = c.accent,
                 modifier = Modifier.padding(12.dp)
@@ -12272,403 +13344,314 @@ fun BackupDialog(
                         .fillMaxWidth()
                         .weight(1f)
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp)
                 ) {
-                // Header
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(56.dp)
-                            .background(c.accent.copy(alpha = 0.12f), CircleShape)
-                            .border(1.dp, c.accent.copy(alpha = 0.3f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Default.CloudUpload,
-                            contentDescription = null,
-                            tint = c.accent,
-                            modifier = Modifier.size(28.dp)
-                        )
+                    val isGoogleDrive = customBackupPath.contains("com.google.android.apps.docs")
+                    val isOneDrive = customBackupPath.contains("onedrive") || customBackupPath.contains("microsoft")
+                    val isDropbox = customBackupPath.contains("dropbox")
+                    val isCloudFolder = isGoogleDrive || isOneDrive || isDropbox || customBackupPath.contains("cloud")
+                    val folderLabel = when {
+                        isGoogleDrive -> "Google Drive"
+                        isOneDrive -> "OneDrive"
+                        isDropbox -> "Dropbox"
+                        else -> "Local backup folder"
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        "Automate, sync, or restore offline",
-                        fontSize = 11.sp,
-                        color = c.textSecondary
-                    )
-                }
+                    val currentPath = when {
+                        customBackupPath.isEmpty() -> viewModel.getBackupFolder(false, "").absolutePath
+                        isGoogleDrive || isOneDrive || isDropbox -> null  // shown as cloud below
+                        customBackupPath.startsWith("content://") -> {
+                            try {
+                                val uri = android.net.Uri.parse(customBackupPath)
+                                val docId = android.provider.DocumentsContract.getTreeDocumentId(uri)
+                                val decoded = java.net.URLDecoder.decode(docId, "UTF-8")
+                                if (decoded.startsWith("primary:")) "/storage/emulated/0/" + decoded.removePrefix("primary:")
+                                else decoded
+                            } catch (_: Exception) { customBackupPath }
+                        }
+                        else -> customBackupPath
+                    }
+                    val displayPath = when {
+                        isGoogleDrive -> "Synced to Google Drive"
+                        isOneDrive -> "Synced to OneDrive"
+                        isDropbox -> "Synced to Dropbox"
+                        currentPath == null -> "Cloud Storage"
+                        else -> currentPath.removePrefix("/storage/emulated/0").trimStart('/').let { if (it.isEmpty()) "Internal Storage" else it }
+                    }
+                    val backupFrequencies = listOf("MANUAL" to "Off", "DAILY" to "Daily", "WEEKLY" to "Weekly", "MONTHLY" to "Monthly")
+                    val frequencyLabel = backupFrequencies.firstOrNull { it.first == freq }?.second ?: freq
+                    val lastBackupLabel = if (lastTime == 0L) "Never" else {
+                        java.text.SimpleDateFormat("d MMM yyyy, h:mm a", java.util.Locale.getDefault()).format(java.util.Date(lastTime))
+                    }
 
-                HorizontalDivider(color = c.divider)
-
-                // 1. Auto Backup Frequency
-                ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        "AUTOMATIC BACKUP FREQUENCY",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = c.textSecondary,
-                        letterSpacing = 0.5.sp
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        listOf(
-                            "MANUAL" to "Off",
-                            "DAILY" to "Daily",
-                            "WEEKLY" to "Weekly",
-                            "MONTHLY" to "Monthly"
-                        ).forEach { (value, label) ->
-                            val active = freq == value
-                            Surface(
-                                color = if (active) c.accent else c.surfaceVariant,
-                                border = BorderStroke(1.dp, if (active) c.accent else c.border),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clickable { viewModel.setBackupFrequency(value) }
-                            ) {
-                                Box(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
+                    // ── Status: last backup, and Back Up Now ───────────────────
+                    ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
+                        BackupSectionCard {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                BackupIconTile(Icons.Default.CloudUpload, c.accent)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    BackupSectionLabel("LAST BACKUP")
+                                    Text(lastBackupLabel, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = c.text)
                                     Text(
-                                        label,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (active) Color.White else c.text,
+                                        "Automatic: $frequencyLabel · $folderLabel",
+                                        fontSize = 11.sp,
+                                        color = c.textSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
-                        }
-                    }
-                }
-                } // end ProGate (auto backup frequency)
-
-                // 2. Backup Storage Path
-                ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        "BACKUP STORAGE LOCATION",
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = c.textSecondary,
-                        letterSpacing = 0.5.sp
-                    )
-                    Surface(
-                        color = c.surfaceVariant,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, c.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(40.dp)
-                                        .background(c.accent.copy(alpha = 0.12f), CircleShape),
-                                    contentAlignment = Alignment.Center
+                            if (isBackingUp) {
+                                Surface(
+                                    color = c.accent.copy(alpha = 0.08f),
+                                    border = BorderStroke(1.dp, c.accent.copy(alpha = 0.3f)),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    // Show cloud icon for cloud/Drive paths, folder for local
-                                    val isCloud = customBackupPath.contains("com.google.android.apps.docs") ||
-                                        customBackupPath.contains("cloud") ||
-                                        customBackupPath.contains("onedrive") ||
-                                        customBackupPath.contains("dropbox")
-                                    Icon(
-                                        if (isCloud) Icons.Default.Cloud else Icons.Default.Folder,
-                                        contentDescription = null,
-                                        tint = c.accent,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    // Determine if cloud path and pick label accordingly
-                                    val isGoogleDrive = customBackupPath.contains("com.google.android.apps.docs")
-                                    val isOneDrive = customBackupPath.contains("onedrive") || customBackupPath.contains("microsoft")
-                                    val isDropbox = customBackupPath.contains("dropbox")
-                                    val folderLabel = when {
-                                        isGoogleDrive -> "Google Drive"
-                                        isOneDrive    -> "OneDrive"
-                                        isDropbox     -> "Dropbox"
-                                        customBackupPath.isEmpty() -> "Local Backup Folder"
-                                        else          -> "Local Backup Folder"
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        CircularProgressIndicator(color = c.accent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                                        Text(backupStatusText, fontSize = 12.sp, color = c.text, fontWeight = FontWeight.Medium)
                                     }
-                                    Text(
-                                        folderLabel,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = c.text
-                                    )
-                                val currentPath = when {
-                                    customBackupPath.isEmpty() -> viewModel.getBackupFolder(false, "").absolutePath
-                                    isGoogleDrive || isOneDrive || isDropbox -> null  // handled below as cloud
-                                    customBackupPath.startsWith("content://") -> {
-                                        try {
-                                            val uri = android.net.Uri.parse(customBackupPath)
-                                            val docId = android.provider.DocumentsContract.getTreeDocumentId(uri)
-                                            val decoded = java.net.URLDecoder.decode(docId, "UTF-8")
-                                            if (decoded.startsWith("primary:")) "/storage/emulated/0/" + decoded.removePrefix("primary:")
-                                            else decoded
-                                        } catch (_: Exception) { customBackupPath }
-                                    }
-                                    else -> customBackupPath
                                 }
-                                // Display path
-                                val displayPath = when {
-                                    isGoogleDrive -> "Synced to Google Drive"
-                                    isOneDrive    -> "Synced to OneDrive"
-                                    isDropbox     -> "Synced to Dropbox"
-                                    currentPath == null -> "Cloud Storage"
-                                    else -> currentPath.removePrefix("/storage/emulated/0").trimStart('/').let { if (it.isEmpty()) "Internal Storage" else it }
+                            } else {
+                                Button(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            isBackingUp = true
+                                            backupStatusText = "Connecting to Secure Storage..."
+                                            delay(700)
+                                            backupStatusText = "Consolidating Database Snapshots..."
+                                            delay(600)
+                                            backupStatusText = "Encrypting backup archive (JSON format)..."
+                                            delay(600)
+                                            backupStatusText = "Saving to secure local system folders..."
+                                            delay(500)
+                                            viewModel.executeBackupNow { success, errMsg ->
+                                                isBackingUp = false
+                                                // No success toast — postBackupNotification (system) and
+                                                // addNotification (in-app bell) already cover completion.
+                                                if (!success) {
+                                                    Toast.makeText(context, "Backup failed: ${errMsg ?: "Unknown error"}", Toast.LENGTH_LONG).show()
+                                                }
+                                            }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().height(46.dp)
+                                ) {
+                                    Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Back Up Now", fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
-                                    Text(
-                                        displayPath,
-                                        fontSize = 11.sp,
-                                        color = c.textSecondary,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (customBackupPath.isEmpty()) {
+                            }
+                        }
+                    } // end ProGate (status and Back Up Now)
+                    if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
+
+                    // ── Automatic backup ───────────────────────────────────────
+                    ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BackupSectionLabel("AUTOMATIC BACKUP")
+                            Surface(
+                                color = c.panelBg,
+                                shape = RoundedCornerShape(percent = 50),
+                                border = BorderStroke(1.dp, c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row {
+                                    backupFrequencies.forEach { (value, label) ->
+                                        val active = freq == value
                                         Text(
-                                            "Using default Scoped Storage folder",
-                                            fontSize = 9.sp,
-                                            color = c.accent,
-                                            fontWeight = FontWeight.Medium
+                                            label,
+                                            color = if (active) c.bg else c.textSecondary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(percent = 50))
+                                                .background(if (active) c.accent else Color.Transparent)
+                                                .clickable { viewModel.setBackupFrequency(value) }
+                                                .padding(vertical = 9.dp)
                                         )
                                     }
                                 }
-                                Row {
+                            }
+                        }
+                    } // end ProGate (automatic backup)
+                    if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
+
+                    // ── Storage location ───────────────────────────────────────
+                    ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BackupSectionLabel("STORAGE LOCATION")
+                            BackupSectionCard {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    BackupIconTile(if (isCloudFolder) Icons.Default.Cloud else Icons.Default.Folder, c.accent)
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(folderLabel, fontSize = 14.sp, fontWeight = FontWeight.Bold, color = c.text)
+                                        // The default folder says so in a small chip right after its path, flowing with the text.
+                                        val pathText = buildAnnotatedString {
+                                            append(displayPath)
+                                            if (customBackupPath.isEmpty()) {
+                                                append("  ")
+                                                appendInlineContent("defaultChip", "[Default]")
+                                            }
+                                        }
+                                        Text(
+                                            pathText,
+                                            fontSize = 11.sp,
+                                            color = c.textSecondary,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis,
+                                            inlineContent = mapOf(
+                                                "defaultChip" to InlineTextContent(
+                                                    Placeholder(
+                                                        width = 4.6.em,
+                                                        height = 1.5.em,
+                                                        placeholderVerticalAlign = PlaceholderVerticalAlign.TextCenter
+                                                    )
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(c.accent.copy(alpha = 0.15f), RoundedCornerShape(6.dp)),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        // Its own line height: the 24sp one it would otherwise inherit (bodyLarge) is
+                                                        // taller than the chip and cut the word off at the bottom.
+                                                        Text(
+                                                            "Default",
+                                                            fontSize = 9.sp,
+                                                            lineHeight = 11.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = c.accent,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                }
+                                            )
+                                        )
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            try {
+                                                folderPickerLauncher.launch(null)
+                                            } catch (e: Throwable) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Couldn't open the folder picker: ${e.message ?: "unknown error"}",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        },
+                                        border = BorderStroke(1.dp, c.accent.copy(alpha = 0.6f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.accent),
+                                        shape = RoundedCornerShape(12.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Change folder", fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
                                     if (customBackupPath.isNotEmpty()) {
                                         TextButton(
                                             onClick = {
                                                 viewModel.setCustomBackupPath("")
                                                 Toast.makeText(context, "Reset to default location", Toast.LENGTH_SHORT).show()
-                                            },
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                                        ) {
-                                            Text("Reset", fontSize = 11.sp, color = c.expense)
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Choose folder button (replaces manual path text input)
-                            Button(
-                                onClick = {
-                                    try {
-                                        folderPickerLauncher.launch(null)
-                                    } catch (e: Throwable) {
-                                        Toast.makeText(context, "Couldn't open the folder picker: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
-                                    }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = c.accent),
-                                shape = RoundedCornerShape(8.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Choose Folder", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                            }
-                        }
-                    }
-                }
-
-                } // end ProGate (backup storage path)
-
-                // 3. Backup Button and Stats
-                ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isBackingUp) {
-                        Surface(
-                            color = c.accent.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.3f)),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                CircularProgressIndicator(color = c.accent, modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                                Text(backupStatusText, fontSize = 12.sp, color = c.text, fontWeight = FontWeight.Medium)
-                            }
-                        }
-                    } else {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Button(
-                                onClick = {
-                                    coroutineScope.launch {
-                                        isBackingUp = true
-                                        backupStatusText = "Connecting to Secure Storage..."
-                                        delay(700)
-                                        backupStatusText = "Consolidating Database Snapshots..."
-                                        delay(600)
-                                        backupStatusText = "Encrypting backup archive (JSON format)..."
-                                        delay(600)
-                                        backupStatusText = "Saving to secure local system folders..."
-                                        delay(500)
-                                        viewModel.executeBackupNow { success, errMsg ->
-                                            isBackingUp = false
-                                            // No success toast — postBackupNotification (system) and
-                                            // addNotification (in-app bell) already cover completion.
-                                            if (!success) {
-                                                Toast.makeText(context, "Backup failed: ${errMsg ?: "Unknown error"}", Toast.LENGTH_LONG).show()
                                             }
+                                        ) {
+                                            Text("Reset", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = c.expense)
                                         }
                                     }
-                                },
-                                colors = ButtonDefaults.buttonColors(containerColor = c.income),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.weight(1.5f),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp)
-                            ) {
-                                Icon(Icons.Default.Backup, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Back Up Now", fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-
-                            Column(
-                                modifier = Modifier.weight(1f),
-                                horizontalAlignment = Alignment.Start
-                            ) {
-                                Text("LAST BACKUP", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.textTertiary)
-                                val dateStr = if (lastTime == 0L) "Never" else {
-                                    val df = java.text.SimpleDateFormat("MMM dd, yyyy HH:mm", java.util.Locale.getDefault())
-                                    df.format(java.util.Date(lastTime))
                                 }
-                                Text(dateStr, fontSize = 11.sp, color = c.textSecondary, fontWeight = FontWeight.Medium)
                             }
                         }
-                    }
-                }
-                } // end ProGate (backup button)
+                    } // end ProGate (storage location)
+                    if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
 
-                HorizontalDivider(color = c.divider)
-
-                // 4. Restore List
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "RESTORE FROM RECENT BACKUPS",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = c.textSecondary,
-                            letterSpacing = 0.5.sp
-                        )
-                        IconButton(
-                            onClick = {
-                                viewModel.refreshAvailableBackups()
-                            },
-                            modifier = Modifier.size(24.dp)
+                    // ── Restore from a backup ──────────────────────────────────
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.Refresh,
-                                contentDescription = "Refresh Backups List",
-                                tint = c.accent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-
-                    if (availableBackups.isEmpty()) {
-                        Surface(
-                            color = c.surfaceVariant.copy(alpha = 0.5f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, c.border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(Icons.Default.Storage, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(24.dp))
-                                Text("No recent automatic or offline backups found. Tap 'Back Up Now' to create one.", fontSize = 11.sp, color = c.textSecondary, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+                            BackupSectionLabel("RESTORE FROM A BACKUP")
+                            IconButton(onClick = { viewModel.refreshAvailableBackups() }, modifier = Modifier.size(28.dp)) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Refresh Backups List", tint = c.accent, modifier = Modifier.size(18.dp))
                             }
                         }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            // Show all available backups
-                            availableBackups.forEach { item ->
-                                Surface(
-                                    color = c.surfaceVariant,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, c.border),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { restoreConfirmItem = item }
+                        BackupSectionCard(contentSpacing = 0.dp) {
+                            if (availableBackups.isEmpty()) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
+                                    Icon(Icons.Default.Storage, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(26.dp))
+                                    Text(
+                                        "No backups found yet. Tap Back Up Now to create one.",
+                                        fontSize = 11.sp,
+                                        color = c.textSecondary,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            } else {
+                                val backupDateFormat = remember { java.text.SimpleDateFormat("d MMM yyyy, h:mm a", java.util.Locale.getDefault()) }
+                                availableBackups.forEachIndexed { idx, item ->
+                                    if (idx > 0) HorizontalDivider(color = c.divider)
+                                    val storageMode = if (item.isGoogleStorage) "Cloud" else "Local"
+                                    val sizeKb = String.format(java.util.Locale.getDefault(), "%.1f KB", item.sizeBytes / 1024.0)
                                     Row(
-                                        modifier = Modifier.padding(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { restoreConfirmItem = item }
+                                            .padding(vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(34.dp)
-                                                .background(
-                                                    if (item.isGoogleStorage) c.accent.copy(alpha = 0.12f)
-                                                    else c.textSecondary.copy(alpha = 0.12f),
-                                                    CircleShape
-                                                ),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Icon(
-                                                if (item.isGoogleStorage) Icons.Default.Cloud else Icons.Default.Storage,
-                                                contentDescription = null,
-                                                tint = if (item.isGoogleStorage) c.accent else c.textSecondary,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                        }
+                                        BackupIconTile(
+                                            if (item.isGoogleStorage) Icons.Default.Cloud else Icons.Default.Storage,
+                                            if (item.isGoogleStorage) c.accent else c.textSecondary,
+                                            size = 36.dp
+                                        )
                                         Column(modifier = Modifier.weight(1f)) {
-                                            val storageMode = if (item.isGoogleStorage) "Cloud" else "Local"
                                             Text(
-                                                item.name.ifBlank { "$storageMode Backup" },
-                                                fontSize = 12.sp,
+                                                item.name.ifBlank { "$storageMode backup" },
+                                                fontSize = 13.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = c.text,
                                                 maxLines = 1,
-                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis
                                             )
-                                            val df = java.text.SimpleDateFormat("MMM dd, yyyy HH:mm:ss", java.util.Locale.getDefault())
-                                            val sizeKb = String.format(java.util.Locale.getDefault(), "%.1f KB", item.sizeBytes / 1024.0)
-                                            Text("$storageMode • ${df.format(java.util.Date(item.timestamp))} • $sizeKb", fontSize = 10.sp, color = c.textSecondary)
+                                            // No "Cloud"/"Local" word: the icon already shows it, and the
+                                            // size then fits.
+                                            Text(
+                                                "${backupDateFormat.format(java.util.Date(item.timestamp))} · $sizeKb",
+                                                fontSize = 10.sp,
+                                                color = c.textSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
-                                        Icon(
-                                            Icons.Default.CloudDownload,
-                                            contentDescription = "Restore",
-                                            tint = c.accent,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        IconButton(
-                                            onClick = { viewModel.deleteBackup(item) },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
+                                        IconButton(onClick = { restoreConfirmItem = item }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.CloudDownload, contentDescription = "Restore", tint = c.accent, modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(onClick = { viewModel.deleteBackup(item) }, modifier = Modifier.size(32.dp)) {
                                             Icon(
-                                                Icons.Default.Delete,
-                                                contentDescription = "Delete Backup File",
-                                                tint = c.expense,
-                                                modifier = Modifier.size(16.dp)
+                                                Icons.Default.Delete, contentDescription = "Delete Backup File",
+                                                tint = c.expense, modifier = Modifier.size(17.dp)
                                             )
                                         }
                                     }
@@ -12676,45 +13659,29 @@ fun BackupDialog(
                             }
                         }
                     }
-                }
+                    if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
 
-                HorizontalDivider(color = c.divider)
-
-                // 5. Manual Backup Actions + Close — grouped in their own nested Column so
-                // the gap between them stays small regardless of the outer 16dp section gap.
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            "MANUAL BACKUP",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = c.textSecondary,
-                            letterSpacing = 0.5.sp
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    // ── Export ─────────────────────────────────────────────────
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BackupSectionLabel("EXPORT")
+                        OutlinedButton(
+                            onClick = {
+                                val date = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.getDefault()).format(java.util.Date())
+                                createDocLauncher.launch("exported_backup_$date.csv")
+                            },
+                            border = BorderStroke(1.dp, c.border),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            OutlinedButton(
-                                onClick = {
-                                    val date = java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.getDefault()).format(java.util.Date())
-                                    createDocLauncher.launch("exported_backup_$date.csv")
-                                },
-                                border = BorderStroke(1.dp, c.border),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Export CSV", fontSize = 11.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                            Icon(Icons.Default.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Export records as CSV", fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (exportedCsv) {
-                            Text("CSV exported successfully!", fontSize = 10.sp, color = c.income, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 2.dp))
+                            Text("CSV exported successfully!", fontSize = 10.sp, color = c.income, fontWeight = FontWeight.Bold)
                         }
                     }
-                }
                 }
                 HorizontalDivider(color = c.divider)
                 Box(
@@ -12838,9 +13805,49 @@ if (restoreConfirmItem != null) {
                     Text("Restoring database snap... please wait", color = c.text)
                 }
             },
-            containerColor = c.surface
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg
         )
     }
+}
+
+/** A Backup & Recovery section box: the theme's card color and outline in the regular style (no
+ *  navy fill in the dark theme), an open section without a box in the flat style. */
+@Composable
+private fun BackupSectionCard(contentSpacing: androidx.compose.ui.unit.Dp = 12.dp, content: @Composable ColumnScope.() -> Unit) {
+    val c = LocalAppColors.current
+    Surface(
+        color = if (c.isBorderless) Color.Transparent else c.cardBg,
+        shape = RoundedCornerShape(14.dp),
+        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 4.dp) else PaddingValues(14.dp)),
+            verticalArrangement = Arrangement.spacedBy(contentSpacing),
+            content = content
+        )
+    }
+}
+
+/** A Backup & Recovery icon in a rounded square tinted with [tint] and outlined in it, so it stays
+ *  clearly visible on every theme. */
+@Composable
+private fun BackupIconTile(icon: androidx.compose.ui.graphics.vector.ImageVector, tint: Color, size: androidx.compose.ui.unit.Dp = 44.dp) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .background(tint.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+            .border(1.dp, tint.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(size / 2))
+    }
+}
+
+@Composable
+private fun BackupSectionLabel(text: String) {
+    Text(text, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = LocalAppColors.current.textSecondary)
 }
 
 /** Import a CSV or JSON backup file from storage. */
@@ -13017,9 +14024,16 @@ private fun ProGate(
 // Also shown from MainAppScreen when the title is tapped (via showProUpgrade).
 // Activation: user pays offline → receives an activation code from the team.
 // ─────────────────────────────────────────────────────────────────────────────
-private val VALID_ACTIVATION_CODES = setOf(
-    "ALP2026-SACHET","ALP2026-ANNUAL", "ALP2026-LIFETIME",
-    "LEDGER-PRO-2026"
+/** Lifetime License codes. */
+private val VALID_ACTIVATION_CODES = setOf("ALP2026-LIFETIME", "LEDGER-PRO-2026")
+
+/** The paid passes by their plan's place on the Pro page (0 = Sachet, 1 = Annual; the Lifetime License never ends) → the pass and its length in days. */
+private val PRO_PASSES: List<Pair<ProPlan, Int>> = listOf(ProPlan.SACHET to 90, ProPlan.ANNUAL to 365)
+
+/** Pass codes → the pass they turn on and its length in days. */
+private val PASS_ACTIVATION_CODES: Map<String, Pair<ProPlan, Int>> = mapOf(
+    "ALP2026-SACHET" to PRO_PASSES[0],
+    "ALP2026-ANNUAL" to PRO_PASSES[1]
 )
 
 /** Trial codes → number of days active before auto-expiry. */
@@ -13028,7 +14042,7 @@ private val TRIAL_ACTIVATION_CODES: Map<String, Int> = mapOf(
     "ALP-TRIAL45-26" to 45
 )
 
-/** Pro upgrade screen — feature list, pricing plans, UPI payment, activation code entry. */
+/** Pro upgrade screen — Pro status, feature list, pricing plans, UPI payment, activation code entry. */
 @Composable
 fun ProUpgradeDialog(
     autoTrackedThisMonth: Int = 0,
@@ -13041,8 +14055,10 @@ fun ProUpgradeDialog(
     var codeError by remember { mutableStateOf(false) }
     var selectedPlan by remember { mutableStateOf(1) }  // 0=Sachet, 1=Annual, 2=Lifetime
     val isPaid = viewModel?.isPaidFeaturesEnabled?.collectAsStateWithLifecycle()?.value ?: false
+    val proExpiresAt = viewModel?.proExpiresAt?.collectAsStateWithLifecycle()?.value ?: 0L
+    val proPlan = viewModel?.proPlan?.collectAsStateWithLifecycle()?.value
+    val hasLifetime = isPaid && proPlan == ProPlan.LIFETIME
 
-    // UPI payment launcher — checks Status from UPI app response
     val upiLauncher = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -13050,7 +14066,9 @@ fun ProUpgradeDialog(
             ?: result.data?.getStringExtra("status") ?: ""
         when {
             status.equals("SUCCESS", ignoreCase = true) -> {
-                viewModel?.setPaidFeaturesEnabled(true)
+                // The Sachet and Annual passes run out; the Lifetime License doesn't.
+                val pass = PRO_PASSES.getOrNull(selectedPlan)
+                if (pass != null) viewModel?.activateProWithExpiry(pass.second, pass.first) else viewModel?.setPaidFeaturesEnabled(true)
                 viewModel?.addProStatusInAppNotification(true)
                 Toast.makeText(context, "✦ AutoLedger Pro activated! Payment confirmed.", Toast.LENGTH_LONG).show()
                 onDismiss()
@@ -13068,126 +14086,216 @@ fun ProUpgradeDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = c.bg
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .then(Modifier.windowInsetsPadding(androidx.compose.foundation.layout.WindowInsets.ime))
-            ) {
-                // Scrollable content
+        EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
+        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            val pageScroll = rememberScrollState()
+            val pageScrolled by remember { derivedStateOf { pageScroll.value > 0 } }
+            val topEdgeAlpha by animateFloatAsState(if (pageScrolled) 1f else 0f, label = "ProPageTopEdge")
+            val topEdgeLine = c.text.copy(alpha = 0.15f)
+            val topEdgeShade = Color.Black.copy(alpha = if (c.isDark) 0.45f else 0.10f)
+            // The whole page scrolls, title included, between the status bar and the navigation bar (or keyboard).
+            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                 Column(
                     modifier = Modifier
                         .weight(1f)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        // Once the page is scrolled, a line and a soft shadow under the status bar show where the
+                        // window ends, so the content slides under them instead of seeming to run into the status bar.
+                        .drawWithContent {
+                            drawContent()
+                            if (topEdgeAlpha > 0f) {
+                                val shadeHeight = 10.dp.toPx()
+                                drawRect(
+                                    Brush.verticalGradient(listOf(topEdgeShade, Color.Transparent), endY = shadeHeight),
+                                    size = Size(size.width, shadeHeight),
+                                    alpha = topEdgeAlpha
+                                )
+                                val stroke = 1.dp.toPx()
+                                drawLine(topEdgeLine, Offset(0f, stroke / 2), Offset(size.width, stroke / 2), strokeWidth = stroke, alpha = topEdgeAlpha)
+                            }
+                        }
+                        .verticalScroll(pageScroll)
+                        .padding(horizontal = 16.dp, vertical = 20.dp),
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    // ── Header ────────────────────────────────────────────────
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Surface(shape = CircleShape, color = c.accent.copy(0.15f), modifier = Modifier.size(48.dp)) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = c.accent, modifier = Modifier.size(26.dp))
+                    // ── Title: the icon on the left, the name and tagline on the right ──
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .background(
+                                        Brush.linearGradient(listOf(c.accent.copy(alpha = 0.30f), c.accent.copy(alpha = 0.08f))),
+                                        RoundedCornerShape(18.dp)
+                                    )
+                                    .border(1.dp, c.accent.copy(alpha = 0.5f), RoundedCornerShape(18.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = c.accent, modifier = Modifier.size(28.dp))
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("AutoLedger Pro", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp, color = c.text, maxLines = 1)
+                                Text(
+                                    "Let your SMS keep the books",
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    color = c.accent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                         }
-                        Column {
-                            Text("AutoLedger Pro", fontWeight = FontWeight.ExtraBold, fontSize = 22.sp, color = c.text)
-                            Text("Automate your finances", fontSize = 13.sp, color = c.textSecondary)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = c.textSecondary, modifier = Modifier.size(20.dp))
-                        }
+                        // Same text style as the Parser Key Rules notes.
+                        Text(
+                            "Every bank, card and wallet transaction tracked and filed for you, on your phone.",
+                            fontSize = 11.sp,
+                            color = c.textSecondary
+                        )
                     }
 
-                    // ── Savings counter ───────────────────────────────────────
-                    if (autoTrackedThisMonth > 0 || isPaid) {
+                    // ── Pro status (when it's on) ───────────────────────────────
+                    if (isPaid) {
+                        val statusText = if (proPlan != ProPlan.LIFETIME && proExpiresAt > 0L) {
+                            val ends = java.text.SimpleDateFormat("d MMM yyyy, h:mm a", java.util.Locale.getDefault()).format(java.util.Date(proExpiresAt))
+                            "${(proPlan ?: ProPlan.TRIAL).label} · ends $ends"
+                        } else {
+                            "${ProPlan.LIFETIME.label} · all features unlocked"
+                        }
                         Surface(
-                            color = c.accent.copy(0.08f),
+                            color = c.income.copy(alpha = 0.10f),
                             shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, c.accent.copy(0.25f)),
+                            border = BorderStroke(1.dp, c.income.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(modifier = Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.TrendingUp, contentDescription = null, tint = c.accent, modifier = Modifier.size(22.dp))
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = c.income, modifier = Modifier.size(22.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    val count = if (autoTrackedThisMonth > 0) autoTrackedThisMonth else 87
-                                    Text("This month we auto-tracked", fontSize = 11.sp, color = c.textSecondary)
-                                    Text("$count transactions", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = c.accent)
-                                    Text("saving you from hours of typing ✦", fontSize = 11.sp, color = c.textSecondary)
+                                    Text("Pro is active", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text)
+                                    Text(statusText, fontSize = 11.sp, color = c.textSecondary)
                                 }
                             }
                         }
                     }
 
-                    // ── Pro features list ─────────────────────────────────────
-                    Text("WHAT YOU UNLOCK", fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                        color = c.textSecondary, letterSpacing = 1.sp, modifier = Modifier.align(Alignment.Start))
-                    val features = listOf(
-                        Icons.Default.Sms to "Auto SMS Scan" to "Auto-Tracks UPI, bank & wallet transactions",
-                        Icons.Default.Category to "Smart Categorisation" to "Auto-maps merchants to the right category",
-                        Icons.Default.CloudUpload to "Cloud Backup" to "Never lose your data — auto-backs up daily",
-                        Icons.Default.FilterList to "Advanced Filters" to "Filter by category, account & date range",
-                        Icons.Default.DateRange to "Long-range Analysis" to "3-month, 6-month & yearly charts",
-                        Icons.Default.Calculate to "Budget Tools" to "Budgeted-only view, income targets & more"
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-                        features.forEach { (iconLabel, desc) ->
-                            val (icon, label) = iconLabel
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Surface(shape = CircleShape, color = c.accent.copy(0.12f), modifier = Modifier.size(30.dp)) {
-                                    Box(contentAlignment = Alignment.Center) { Icon(icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(15.dp)) }
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.text)
-                                    Text(desc, fontSize = 11.sp, color = c.textSecondary)
-                                }
-                                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = c.income, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = c.divider)
-
-                    // ── Pricing plans ─────────────────────────────────────────
-                    Text("CHOOSE YOUR PLAN", fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                        color = c.textSecondary, letterSpacing = 1.sp, modifier = Modifier.align(Alignment.Start))
-                    val plans = listOf(
-                        Triple("🧪 Sachet Pass", "₹39 for 3 months", "Just testing it out"),
-                        Triple("⭐ Annual Pass", "₹149 per year", "Best Value — Save 38%"),
-                        Triple("♾ Lifetime License", "₹299 one-time", "Most Popular — Pay once, use forever")
-                    )
-                    plans.forEachIndexed { idx, (title, price, tag) ->
-                        val isSelected = selectedPlan == idx
+                    // ── This month's auto-tracking ──────────────────────────────
+                    if (autoTrackedThisMonth > 0) {
                         Surface(
-                            color = if (isSelected) c.accent.copy(0.10f) else c.surface,
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(if (isSelected) 2.dp else 1.dp, if (isSelected) c.accent else c.border),
-                            modifier = Modifier.fillMaxWidth().clickable { selectedPlan = idx }
+                            color = c.accent.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.25f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(modifier = Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                RadioButton(selected = isSelected, onClick = { selectedPlan = idx },
-                                    colors = RadioButtonDefaults.colors(selectedColor = c.accent))
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = null, tint = c.accent, modifier = Modifier.size(22.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text)
-                                        if (idx == 1) Surface(color = c.income.copy(0.15f), shape = RoundedCornerShape(4.dp)) {
-                                            Text("BEST VALUE", fontSize = 7.sp, color = c.income, fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp))
+                                    Text("This month we auto-tracked", fontSize = 11.sp, color = c.textSecondary)
+                                    Text("$autoTrackedThisMonth transactions", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = c.accent)
+                                    Text("saving you hours of typing", fontSize = 11.sp, color = c.textSecondary)
+                                }
+                            }
+                        }
+                    }
+
+                    // ── What Pro unlocks ────────────────────────────────────────
+                    Text("WHAT YOU UNLOCK", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, letterSpacing = 1.sp)
+                    val features = listOf(
+                        Triple(Icons.Default.Sms, "Auto SMS scan", "UPI, bank & wallet SMS"),
+                        Triple(Icons.Default.Category, "Smart categories", "Merchants filed for you"),
+                        Triple(Icons.Default.CloudUpload, "Auto backup", "Daily, to any folder"),
+                        Triple(Icons.Default.FilterList, "Advanced filters", "Category, account & dates"),
+                        Triple(Icons.Default.DateRange, "Long-range analysis", "3, 6 & 12-month views"),
+                        Triple(Icons.Default.Calculate, "Budget tools", "Budgeted-only, income targets")
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        features.chunked(2).forEach { pair ->
+                            Row(modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                pair.forEach { (icon, label, desc) ->
+                                    Surface(
+                                        color = if (c.isBorderless) Color.Transparent else c.cardBg,
+                                        shape = RoundedCornerShape(14.dp),
+                                        border = BorderStroke(1.dp, if (c.isBorderless) c.flatBorder else c.border),
+                                        modifier = Modifier.weight(1f).fillMaxHeight()
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Box(
+                                                modifier = Modifier.size(30.dp).background(c.accent.copy(alpha = 0.14f), RoundedCornerShape(9.dp)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(icon, contentDescription = null, tint = c.accent, modifier = Modifier.size(16.dp))
+                                            }
+                                            Text(label, fontWeight = FontWeight.Bold, fontSize = 12.sp, color = c.text)
+                                            Text(desc, fontSize = 10.sp, color = c.textSecondary, lineHeight = 13.sp)
                                         }
                                     }
-                                    Text(price, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp, color = if (isSelected) c.accent else c.text)
-                                    Text(tag, fontSize = 11.sp, color = c.textSecondary)
                                 }
                             }
                         }
                     }
 
-                    // ── Tagline ────────────────────────────────────────────────
-                    Surface(color = c.income.copy(0.07f), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    // ── Plans ───────────────────────────────────────────────────
+                    Text("CHOOSE YOUR PLAN", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, letterSpacing = 1.sp)
+                    // Name, what it's for, how long it lasts, and its badge (if any).
+                    val plans = listOf(
+                        listOf("Sachet Pass", "Just testing it out", "3 months", ""),
+                        listOf("Annual Pass", "Save 38% over a year of Sachets", "per year", "BEST VALUE"),
+                        listOf("Lifetime License", "Pay once, use forever", "one-time", "MOST POPULAR")
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        plans.forEachIndexed { idx, (name, tagline, term, badge) ->
+                            val isSelected = selectedPlan == idx
+                            Surface(
+                                onClick = { selectedPlan = idx },
+                                color = if (isSelected) c.accent.copy(alpha = 0.10f) else if (c.isBorderless) Color.Transparent else c.cardBg,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(if (isSelected) 2.dp else 1.dp, if (isSelected) c.accent else c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 4.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(
+                                        selected = isSelected,
+                                        onClick = { selectedPlan = idx },
+                                        colors = RadioButtonDefaults.colors(selectedColor = c.accent, unselectedColor = c.textSecondary)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(name, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text)
+                                            if (badge.isNotEmpty()) {
+                                                val badgeColor = if (idx == 1) c.income else Color(0xFFFFA000)
+                                                Surface(color = badgeColor.copy(alpha = 0.15f), shape = RoundedCornerShape(4.dp)) {
+                                                    Text(
+                                                        badge, fontSize = 7.sp, color = badgeColor, fontWeight = FontWeight.Bold,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(tagline, fontSize = 11.sp, color = c.textSecondary)
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            "₹${planAmountsStr[idx].removeSuffix(".00")}",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 18.sp,
+                                            color = if (isSelected) c.accent else c.text
+                                        )
+                                        Text(term, fontSize = 10.sp, color = c.textSecondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Surface(color = c.income.copy(alpha = 0.07f), shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(
                             "\"Automate your budget for less than the price of one cutting chai a month.\"",
                             fontSize = 12.sp, color = c.income, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
@@ -13195,122 +14303,151 @@ fun ProUpgradeDialog(
                         )
                     }
 
-                    // ── UPI Buy Button ────────────────────────────────────────
-                    Button(
-                        onClick = {
-                            val upiUri = android.net.Uri.Builder()
-                                .scheme("upi").authority("pay")
-                                .appendQueryParameter("pa", "tamilselvanmsr@oksbi")
-                                .appendQueryParameter("pn", "AutoLedger")
-                                .appendQueryParameter("am", planAmountsStr[selectedPlan])
-                                .appendQueryParameter("cu", "INR")
-                                .appendQueryParameter("tn", "AutoLedger ${planNames[selectedPlan]}")
-                                .build()
-                            val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, upiUri)
-                            try {
-                                upiLauncher.launch(intent)
-                            } catch (_: android.content.ActivityNotFoundException) {
-                                Toast.makeText(context, "No UPI app found. Install GPay, PhonePe, or Paytm and try again.", Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = c.income),
-                        shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(vertical = 14.dp)
-                    ) {
-                        Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
+                    // ── Buy with UPI ────────────────────────────────────────────
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = {
+                                val upiUri = android.net.Uri.Builder()
+                                    .scheme("upi").authority("pay")
+                                    .appendQueryParameter("pa", "tamilselvanmsr@oksbi")
+                                    .appendQueryParameter("pn", "AutoLedger")
+                                    .appendQueryParameter("am", planAmountsStr[selectedPlan])
+                                    .appendQueryParameter("cu", "INR")
+                                    .appendQueryParameter("tn", "AutoLedger ${planNames[selectedPlan]}")
+                                    .build()
+                                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, upiUri)
+                                try {
+                                    upiLauncher.launch(intent)
+                                } catch (_: android.content.ActivityNotFoundException) {
+                                    Toast.makeText(context, "No UPI app found. Install GPay, PhonePe, or Paytm and try again.", Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            // With the Lifetime License on there's nothing left to buy (a pass wouldn't change anything).
+                            enabled = !hasLifetime,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = c.income,
+                                contentColor = Color.White,
+                                disabledContainerColor = c.text.copy(alpha = 0.08f),
+                                disabledContentColor = c.textSecondary
+                            ),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Icon(
+                                if (hasLifetime) Icons.Default.CheckCircle else Icons.Default.Payment,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                if (hasLifetime) "Lifetime License is active"
+                                else "Buy ${planNames[selectedPlan]} — ₹${planAmountsStr[selectedPlan].removeSuffix(".00")}",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 15.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Text(
-                            "Buy Pro — ₹${planAmountsStr[selectedPlan].removeSuffix(".00")}",
-                            fontWeight = FontWeight.ExtraBold, fontSize = 16.sp
+                            if (hasLifetime) "Every Pro feature is yours for good."
+                            else "Opens your UPI app (GPay / PhonePe / Paytm). Pro unlocks as soon as the payment succeeds.",
+                            fontSize = 10.sp, color = c.textSecondary, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
                         )
                     }
-                    Text(
-                        "Opens your UPI app (GPay / PhonePe / Paytm). Pro unlocks instantly on successful payment.",
-                        fontSize = 10.sp, color = c.textSecondary, textAlign = TextAlign.Center
-                    )
 
                     HorizontalDivider(color = c.divider)
 
-                    // ── Activation code entry ─────────────────────────────────
-                    Text("HAVE AN ACTIVATION CODE?", fontSize = 10.sp, fontWeight = FontWeight.Bold,
-                        color = c.textSecondary, letterSpacing = 1.sp, modifier = Modifier.align(Alignment.Start))
-                    OutlinedTextField(
-                        value = codeInput,
-                        onValueChange = { codeInput = it.uppercase().replace(" ", ""); codeError = false },
-                        label = { Text("Enter activation code", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        isError = codeError,
-                        supportingText = if (codeError) {{ Text("Invalid code. Please check and try again.", color = c.expense, fontSize = 11.sp) }} else null,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = c.accent, focusedLabelColor = c.accent,
-                            focusedTextColor = c.text, unfocusedTextColor = c.text
-                        ),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Button(
-                        onClick = {
-                            val trimmed = codeInput.trim()
-                            val trialDays = TRIAL_ACTIVATION_CODES[trimmed]
-                            val alreadyUsed = viewModel?.isCodeAlreadyUsed(trimmed) == true
-                            when {
-                                trimmed.equals("DEACTIVATE", ignoreCase = true) -> {
-                                    viewModel?.setPaidFeaturesEnabled(false)
-                                    viewModel?.addProStatusInAppNotification(false)
-                                    Toast.makeText(context, "AutoLedger Pro deactivated.", Toast.LENGTH_SHORT).show()
-                                    onDismiss()
+                    // ── Activation code ─────────────────────────────────────────
+                    Text("HAVE AN ACTIVATION CODE?", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, letterSpacing = 1.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+                        OutlinedTextField(
+                            value = codeInput,
+                            onValueChange = { codeInput = it.uppercase().replace(" ", ""); codeError = false },
+                            label = { Text("Activation code", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            isError = codeError,
+                            supportingText = if (codeError) {
+                                { Text("Invalid code. Please check and try again.", color = c.expense, fontSize = 11.sp) }
+                            } else null,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = c.accent, focusedLabelColor = c.accent,
+                                unfocusedBorderColor = c.border,
+                                focusedTextColor = c.text, unfocusedTextColor = c.text
+                            ),
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val trimmed = codeInput.trim()
+                                val trialDays = TRIAL_ACTIVATION_CODES[trimmed]
+                                val pass = PASS_ACTIVATION_CODES[trimmed]
+                                val alreadyUsed = viewModel?.isCodeAlreadyUsed(trimmed) == true
+                                val isProCode = trialDays != null || pass != null || trimmed in VALID_ACTIVATION_CODES
+                                // The end date after activating, which includes any Pro time that was still left.
+                                fun newEndDate(): String = java.text.SimpleDateFormat("dd MMM yyyy", java.util.Locale.getDefault())
+                                    .format(java.util.Date(viewModel?.proExpiresAt?.value ?: 0L))
+                                when {
+                                    trimmed.equals("DEACTIVATE", ignoreCase = true) -> {
+                                        viewModel?.setPaidFeaturesEnabled(false)
+                                        viewModel?.addProStatusInAppNotification(false)
+                                        Toast.makeText(context, "AutoLedger Pro deactivated.", Toast.LENGTH_SHORT).show()
+                                        onDismiss()
+                                    }
+                                    alreadyUsed -> {
+                                        codeError = true
+                                        Toast.makeText(context, "This code has already been used on this device.", Toast.LENGTH_SHORT).show()
+                                    }
+                                    // The code isn't used up: a trial or pass can't add anything to the Lifetime License.
+                                    isProCode && hasLifetime -> {
+                                        Toast.makeText(context, "The Lifetime License is already active on this phone.", Toast.LENGTH_LONG).show()
+                                    }
+                                    trialDays != null -> {
+                                        viewModel?.activateProWithExpiry(trialDays)
+                                        viewModel?.addProStatusInAppNotification(true)
+                                        viewModel?.markCodeUsed(trimmed)
+                                        Toast.makeText(
+                                            context, "✦ AutoLedger Pro trial ($trialDays days) activated! Expires ${newEndDate()}.", Toast.LENGTH_LONG
+                                        ).show()
+                                        onDismiss()
+                                    }
+                                    pass != null -> {
+                                        viewModel?.activateProWithExpiry(pass.second, pass.first)
+                                        viewModel?.addProStatusInAppNotification(true)
+                                        viewModel?.markCodeUsed(trimmed)
+                                        Toast.makeText(context, "✦ ${pass.first.label} activated! Pro until ${newEndDate()}.", Toast.LENGTH_LONG).show()
+                                        onDismiss()
+                                    }
+                                    VALID_ACTIVATION_CODES.contains(trimmed) -> {
+                                        viewModel?.setPaidFeaturesEnabled(true)
+                                        viewModel?.addProStatusInAppNotification(true)
+                                        viewModel?.markCodeUsed(trimmed)
+                                        Toast.makeText(context, "✦ AutoLedger Pro activated! Enjoy all features.", Toast.LENGTH_LONG).show()
+                                        onDismiss()
+                                    }
+                                    else -> codeError = true
                                 }
-                                alreadyUsed -> {
-                                    codeError = true
-                                    Toast.makeText(context, "This code has already been used on this device.", Toast.LENGTH_SHORT).show()
-                                }
-                                trialDays != null -> {
-                                    viewModel?.activateProWithExpiry(trialDays)
-                                    viewModel?.addProStatusInAppNotification(true)
-                                    viewModel?.markCodeUsed(trimmed)
-                                    val expiry = java.text.SimpleDateFormat("dd MMM yyyy", java.util.Locale.getDefault())
-                                        .format(java.util.Date(System.currentTimeMillis() + trialDays * 86_400_000L))
-                                    Toast.makeText(context, "✦ AutoLedger Pro trial ($trialDays days) activated! Expires $expiry.", Toast.LENGTH_LONG).show()
-                                    onDismiss()
-                                }
-                                VALID_ACTIVATION_CODES.contains(trimmed) -> {
-                                    viewModel?.setPaidFeaturesEnabled(true)
-                                    viewModel?.addProStatusInAppNotification(true)
-                                    viewModel?.markCodeUsed(trimmed)
-                                    Toast.makeText(context, "✦ AutoLedger Pro activated! Enjoy all features.", Toast.LENGTH_LONG).show()
-                                    onDismiss()
-                                }
-                                else -> codeError = true
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = c.accent),
-                        shape = RoundedCornerShape(12.dp),
-                        enabled = codeInput.isNotBlank()
-                    ) {
-                        Icon(Icons.Default.VpnKey, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Activate with Code", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    // ── “Maybe Later” ── inside scroll so keyboard doesn’t bury it
-                    Surface(
-                        color = c.text.copy(alpha = 0.06f),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        TextButton(
-                            onClick = onDismiss,
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                            colors = ButtonDefaults.textButtonColors(contentColor = c.textSecondary)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                            shape = RoundedCornerShape(12.dp),
+                            enabled = codeInput.isNotBlank(),
+                            modifier = Modifier.padding(top = 8.dp).height(48.dp)
                         ) {
-                            Text("Maybe later", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Icon(Icons.Default.VpnKey, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Activate", fontWeight = FontWeight.Bold, fontSize = 14.sp)
                         }
                     }
-                    Spacer(Modifier.height(4.dp))
-                } // end scrollable
+
+                    Button(
+                        onClick = onDismiss,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.08f), contentColor = c.text),
+                        border = BorderStroke(1.dp, c.text.copy(alpha = 0.12f)),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Maybe later", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }
@@ -13421,6 +14558,7 @@ fun getPeriodRange(mode: DisplayMode, anchorTime: Long): Pair<Long, Long> {
 }
 
 /** Settings for Accounts tab — visibility toggles, CC details, SMS blocklist management. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AccountCenterSettingsDialog(
     viewModel: FinanceViewModel,
@@ -13436,6 +14574,16 @@ fun AccountCenterSettingsDialog(
 ) {
     val c = LocalAppColors.current
     var patternInput by remember { mutableStateOf("") }
+    // The tour's SMS blocklist step opens this window and, once it has finished opening, scrolls
+    // smoothly down to the blocklist section.
+    val blocklistInView = remember { BringIntoViewRequester() }
+    val tourStepIndex by viewModel.tourStep.collectAsStateWithLifecycle()
+    LaunchedEffect(tourStepIndex) {
+        if (tourStepIndex == TourStep.SMS_BLOCKLIST.ordinal) {
+            delay(400)
+            blocklistInView.bringIntoView()
+        }
+    }
     val switchColors = SwitchDefaults.colors(
         checkedThumbColor = c.accent,
         checkedTrackColor = c.accent.copy(alpha = 0.45f),
@@ -13485,7 +14633,15 @@ fun AccountCenterSettingsDialog(
                                 .padding(vertical = 8.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text(label, fontSize = 12.sp, color = if (sel) c.accent else c.text, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 2.dp))
+                            Text(
+                                label,
+                                fontSize = 12.sp,
+                                color = if (sel) c.accent else c.text,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 2.dp)
+                            )
                         }
                     }
                 }
@@ -13547,7 +14703,7 @@ fun AccountCenterSettingsDialog(
             HorizontalDivider(color = c.divider)
 
             // ── SMS import blocklist ────────────────────────────────
-            Column {
+            Column(modifier = Modifier.bringIntoViewRequester(blocklistInView)) {
                 Text("SMS IMPORT BLOCKLIST", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.textSecondary, letterSpacing = 0.8.sp)
                 Text(
                     "Block SMS imports by wallet name or sender. Wildcards: HDFC*, *1234, *paytm*",
@@ -13587,6 +14743,8 @@ fun AccountCenterSettingsDialog(
                         Icon(Icons.Default.Add, contentDescription = "Add pattern", tint = c.accent, modifier = Modifier.size(16.dp))
                     }
                 }
+                // After the window has opened and scrolled down here.
+                TourTip(viewModel, TourStep.SMS_BLOCKLIST, appearDelayMs = 1_000)
             }
             smsBlocklistPatterns.toList().forEach { pattern ->
                 Surface(
@@ -13820,6 +14978,124 @@ fun formatPeriodLabel(mode: DisplayMode, anchorTime: Long): String {
     }
 }
 
+/** The periods offered in the Records options menu and the Analysis period menu, top to bottom. */
+private val PERIOD_PICKER_OPTIONS = listOf(
+    DisplayMode.DAILY to "Daily",
+    DisplayMode.WEEKLY to "Weekly",
+    DisplayMode.MONTHLY to "Monthly",
+    DisplayMode.THREE_MONTHS to "3 Months",
+    DisplayMode.SIX_MONTHS to "6 Months",
+    DisplayMode.ONE_YEAR to "1 Year"
+)
+private val PRO_PERIODS = setOf(DisplayMode.THREE_MONTHS, DisplayMode.SIX_MONTHS, DisplayMode.ONE_YEAR)
+
+/**
+ * The period picker in the Records options menu and the Analysis period menu: the six periods one
+ * below the other, right on the menu's background, and a highlight that glides to the [selected]
+ * one when another is picked (the menu stays open, so the change can be seen). Without Pro, the
+ * longer periods are dimmed with a PRO tag, and tapping one calls [onLockedTap] instead of [onSelect].
+ */
+@Composable
+private fun PeriodPickerList(
+    selected: DisplayMode,
+    isPaid: Boolean,
+    onSelect: (DisplayMode) -> Unit,
+    onLockedTap: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val selectedIndex = PERIOD_PICKER_OPTIONS.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+    val highlightRow by animateFloatAsState(
+        selectedIndex.toFloat(),
+        spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMediumLow),
+        label = "PeriodHighlightRow"
+    )
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            "PERIOD",
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.8.sp,
+            color = c.textSecondary,
+            modifier = Modifier.padding(horizontal = 12.dp)
+        )
+        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
+            // The highlight: one row's size, placed (and moved while the animation runs) during
+            // layout, under the rows. Menus measure their content's intrinsic size, which
+            // BoxWithConstraints can't report, hence the plain layout modifier; for those
+            // unbounded intrinsic queries the highlight takes no space of its own.
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .layout { measurable, constraints ->
+                        if (!constraints.hasBoundedWidth || !constraints.hasBoundedHeight) return@layout layout(0, 0) {}
+                        val rowHeight = constraints.maxHeight / PERIOD_PICKER_OPTIONS.size
+                        val placeable = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(constraints.maxWidth, rowHeight))
+                        layout(constraints.maxWidth, constraints.maxHeight) {
+                            placeable.place(0, (rowHeight * highlightRow).roundToInt())
+                        }
+                    }
+                    .background(c.accent.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+                    .border(1.dp, c.accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            )
+            Column {
+                PERIOD_PICKER_OPTIONS.forEachIndexed { index, (mode, label) ->
+                    val isSelected = index == selectedIndex
+                    val locked = !isPaid && mode in PRO_PERIODS
+                    val labelColor by animateColorAsState(if (isSelected) c.accent else c.text, label = "PeriodLabelColor")
+                    val checkAlpha by animateFloatAsState(if (isSelected) 1f else 0f, label = "PeriodCheckAlpha")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { if (locked) onLockedTap() else onSelect(mode) }
+                            .padding(horizontal = 6.dp)
+                            .testTag("filter_mode_${mode.name.lowercase()}"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            label,
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = labelColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .alpha(if (locked) 0.5f else 1f)
+                        )
+                        if (locked) {
+                            Surface(color = Color(0xFFFFA000), shape = RoundedCornerShape(4.dp)) {
+                                Text(
+                                    "PRO", fontSize = 7.sp, color = Color.White, fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                            }
+                        } else {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = null,
+                                tint = c.accent,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .graphicsLayer {
+                                        alpha = checkAlpha
+                                        scaleX = 0.6f + 0.4f * checkAlpha
+                                        scaleY = 0.6f + 0.4f * checkAlpha
+                                    }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // GESTURE RECOGNITION OVERLAY
 // Passively observes all touch strokes (never consumes events) and triggers:
@@ -14000,4 +15276,770 @@ private fun countDirectionChanges(values: List<Float>, minDelta: Float = 15f): I
         }
     }
     return changes
+}
+
+// ── Upcoming (planned income & expenses) ─────────────────────────────────────
+// Reminders for future bills/income kept apart from transactions (see UpcomingSchedule), so
+// they never change account balances, Records, Analytics or Budgets.
+
+private fun upcomingRepeatLabel(frequency: String): String = when (frequency) {
+    "WEEKLY" -> "Repeats weekly"
+    "MONTHLY" -> "Repeats monthly"
+    "YEARLY" -> "Repeats yearly"
+    else -> "One-time"
+}
+
+private fun upcomingDayLabel(millis: Long): String {
+    val sameYear = Calendar.getInstance().get(Calendar.YEAR) == Calendar.getInstance().apply { timeInMillis = millis }.get(Calendar.YEAR)
+    return SimpleDateFormat(if (sameYear) "d MMM" else "d MMM yyyy", Locale.getDefault()).format(Date(millis))
+}
+
+/** "This month" / "Next month" / "Last month", else "MMMM yyyy", for the month containing [millis]. */
+private fun upcomingMonthLabel(millis: Long): String {
+    val now = Calendar.getInstance()
+    val cal = Calendar.getInstance().apply { timeInMillis = millis }
+    return when ((cal.get(Calendar.YEAR) - now.get(Calendar.YEAR)) * 12 + cal.get(Calendar.MONTH) - now.get(Calendar.MONTH)) {
+        0 -> "This month"
+        1 -> "Next month"
+        -1 -> "Last month"
+        else -> SimpleDateFormat("MMMM yyyy", Locale.getDefault()).format(Date(millis))
+    }
+}
+
+/** One row of the Upcoming screen — an item's next occurrence, or a Completed entry. */
+private data class UpcomingRowData(
+    val key: String,
+    val title: String,
+    val amount: Double,
+    val type: String,
+    val category: String,
+    val frequency: String,
+    val due: Long,
+    val item: RecurringTransaction? = null,
+    val entry: UpcomingDoneEntry? = null
+)
+
+@Composable
+private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
+    val c = LocalAppColors.current
+    val recurringAll by viewModel.allRecurringTransactions.collectAsStateWithLifecycle()
+    val history by viewModel.upcomingDoneHistory.collectAsStateWithLifecycle()
+    val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle()
+    val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
+    var showCompleted by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var showEditor by remember { mutableStateOf(false) }
+    var editorItem by remember { mutableStateOf<RecurringTransaction?>(null) }
+    var actionItem by remember { mutableStateOf<RecurringTransaction?>(null) }
+    var actionEntry by remember { mutableStateOf<UpcomingDoneEntry?>(null) }
+    var confirmDelete by remember { mutableStateOf<RecurringTransaction?>(null) }
+
+    val items = remember(recurringAll) { recurringAll.filter { !it.autoLog } }
+    val todayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+    fun matchesQuery(vararg fields: String?): Boolean {
+        val q = query.trim()
+        return q.isEmpty() || fields.any { it?.contains(q, ignoreCase = true) == true }
+    }
+    fun categoryName(name: String) = CategoryResolver.resolve(name, customCats).displayName
+    val rows: List<UpcomingRowData> = if (showCompleted) {
+        history.filter { matchesQuery(it.title, categoryName(it.category)) }
+            .sortedByDescending { it.dueDate }
+            .map { UpcomingRowData("done-${it.id}", it.title, it.amount, it.type, it.category, it.frequency, it.dueDate, entry = it) }
+    } else {
+        items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { due -> item to due } }
+            .filter { (item, _) -> matchesQuery(item.title, categoryName(item.category), item.note) }
+            .sortedBy { it.second }
+            .map { (item, due) -> UpcomingRowData("item-${item.id}", item.title, item.amount, item.type, item.category, item.frequency, due, item = item) }
+    }
+    // Rows are date-sorted, so groupBy keeps "overdue" (earliest) first on the Upcoming tab and the
+    // newest month first on the Completed tab.
+    val groups = rows.groupBy { row ->
+        if (!showCompleted && row.due < todayStart) "overdue" else SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(row.due))
+    }.toList()
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
+        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+                Surface(shadowElevation = 6.dp, color = c.bg) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(start = 8.dp)) {
+                            Text("Upcoming", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = c.text)
+                            Spacer(Modifier.height(1.dp))
+                            Text(
+                                "Planned bills & income · not counted in balances",
+                                fontSize = 11.sp,
+                                color = c.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .padding(end = 5.dp)
+                                .size(36.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(c.text.copy(alpha = 0.07f))
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = c.text, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+                HorizontalDivider(color = c.text.copy(alpha = 0.15f), thickness = 1.dp)
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item(key = "tabs") {
+                        Surface(
+                            color = c.panelBg,
+                            shape = RoundedCornerShape(percent = 50),
+                            border = BorderStroke(1.dp, c.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row {
+                                listOf(false to "Upcoming", true to "Completed").forEach { (completedTab, label) ->
+                                    val selected = showCompleted == completedTab
+                                    Text(
+                                        label,
+                                        color = if (selected) c.bg else c.textSecondary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(percent = 50))
+                                            .background(if (selected) c.accent else Color.Transparent)
+                                            .clickable { showCompleted = completedTab }
+                                            .padding(vertical = 10.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    item(key = "search") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                placeholder = {
+                                    Text(if (showCompleted) "Search completed" else "Search upcoming", color = c.textTertiary, fontSize = 13.sp)
+                                },
+                                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(18.dp)) },
+                                trailingIcon = if (query.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { query = "" }) {
+                                            Icon(
+                                                Icons.Default.Close,
+                                                contentDescription = "Clear search",
+                                                tint = c.textTertiary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                } else null,
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = c.text,
+                                    unfocusedTextColor = c.text,
+                                    focusedBorderColor = c.accent,
+                                    unfocusedBorderColor = c.border,
+                                    cursorColor = c.accent
+                                ),
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            // Add button right beside search, matching the field's height and corners.
+                            FilledIconButton(
+                                onClick = { editorItem = null; showEditor = true },
+                                shape = RoundedCornerShape(14.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = c.accent, contentColor = c.bg),
+                                modifier = Modifier.size(56.dp)
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Add upcoming", modifier = Modifier.size(26.dp))
+                            }
+                        }
+                    }
+                    if (groups.isEmpty()) {
+                        item(key = "empty") {
+                            val (emptyTitle, emptyBody) = when {
+                                query.isNotBlank() -> "No matches" to "Try a different name, category or note."
+                                showCompleted -> "Nothing marked done yet" to "Items you mark as paid or received show up here."
+                                items.isEmpty() -> Pair(
+                                    "Nothing planned yet",
+                                    "Tap + to add upcoming bills, subscriptions or expected income. " +
+                                        "They're reminders only and never change account balances."
+                                )
+                                else -> "All caught up" to "Everything planned is marked done. Tap + to add something new."
+                            }
+                            Surface(
+                                color = c.panelBg,
+                                shape = RoundedCornerShape(20.dp),
+                                border = BorderStroke(1.dp, c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth().padding(28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(Icons.Default.Event, contentDescription = null, tint = c.textTertiary, modifier = Modifier.size(40.dp))
+                                    Text(emptyTitle, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text, textAlign = TextAlign.Center)
+                                    Text(emptyBody, fontSize = 12.sp, color = c.textSecondary, textAlign = TextAlign.Center)
+                                }
+                            }
+                        }
+                    }
+                    groups.forEach { (groupKey, groupRows) ->
+                        item(key = "group-$showCompleted-$groupKey") {
+                            val isOverdue = groupKey == "overdue"
+                            val net = groupRows.sumOf { if (it.type == "INCOME") it.amount else -it.amount }
+                            Surface(
+                                color = c.cardBg,
+                                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+                                border = if (c.isBorderless) null else BorderStroke(1.dp, if (isOverdue) c.expense.copy(alpha = 0.55f) else c.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            if (isOverdue) "Overdue" else upcomingMonthLabel(groupRows.first().due),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 14.sp,
+                                            color = if (isOverdue) c.expense else c.text,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        AmountText(
+                                            (if (net >= 0) "+" else "") + decFormat.format(net),
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = if (net >= 0) c.income else c.expense
+                                        )
+                                    }
+                                    groupRows.forEachIndexed { rowIdx, row ->
+                                        if (rowIdx > 0) HorizontalDivider(color = c.divider)
+                                        UpcomingRow(
+                                            row = row,
+                                            decFormat = decFormat,
+                                            customCats = customCats,
+                                            todayStart = todayStart,
+                                            onClick = {
+                                                if (row.entry != null) actionEntry = row.entry else actionItem = row.item
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    actionItem?.let { item ->
+        val cat = CategoryResolver.resolve(item.category, customCats)
+        val due = UpcomingSchedule.nextDue(item)
+        val isIncome = item.type == "INCOME"
+        ModernDialogFrame(title = item.title, icon = cat.icon, iconColor = cat.color, onDismiss = { actionItem = null }) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(item.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 22.sp,
+                color = if (isIncome) c.income else c.expense
+            )
+            Text(
+                listOfNotNull(due?.let { "Due ${upcomingDayLabel(it)}" }, upcomingRepeatLabel(item.frequency), cat.displayName).joinToString(" · "),
+                fontSize = 12.sp,
+                color = c.textSecondary
+            )
+            item.note?.let { Text(it, fontSize = 12.sp, color = c.textTertiary) }
+            if (due != null) {
+                val after = UpcomingSchedule.nextDue(item.copy(lastExecutedDate = due))
+                Button(
+                    onClick = { viewModel.markUpcomingDone(item); actionItem = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = c.income, contentColor = c.bg),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (isIncome) "Mark as received" else "Mark as paid", fontWeight = FontWeight.Bold)
+                }
+                Text(
+                    if (after != null) "Next due after this: ${upcomingDayLabel(after)}" else "One-time, so it moves to Completed.",
+                    fontSize = 11.sp,
+                    color = c.textTertiary
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { editorItem = item; showEditor = true; actionItem = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.border),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Edit")
+                }
+                OutlinedButton(
+                    onClick = { confirmDelete = item; actionItem = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.expense.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.expense),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Delete")
+                }
+            }
+        }
+    }
+
+    actionEntry?.let { entry ->
+        val cat = CategoryResolver.resolve(entry.category, customCats)
+        val isIncome = entry.type == "INCOME"
+        val canUndo = UpcomingSchedule.undoableItem(entry, items) != null
+        ModernDialogFrame(title = entry.title, icon = cat.icon, iconColor = cat.color, onDismiss = { actionEntry = null }) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(entry.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 22.sp,
+                color = if (isIncome) c.income else c.expense
+            )
+            Text(
+                "${if (isIncome) "Received" else "Paid"} · due ${upcomingDayLabel(entry.dueDate)} · marked ${upcomingDayLabel(entry.doneAt)}",
+                fontSize = 12.sp,
+                color = c.textSecondary
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                if (canUndo) {
+                    Button(
+                        onClick = { viewModel.undoUpcomingDone(entry); actionEntry = null },
+                        colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Undo", fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+                OutlinedButton(
+                    onClick = { viewModel.removeUpcomingDoneEntry(entry); actionEntry = null },
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.expense.copy(alpha = 0.5f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.expense),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Remove", maxLines = 1)
+                }
+            }
+        }
+    }
+
+    confirmDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { confirmDelete = null },
+            title = { Text("Delete \"${item.title}\"?", fontWeight = FontWeight.Bold, color = c.text) },
+            text = { Text("It's removed from Upcoming. Anything already marked done stays in Completed.", color = c.textSecondary, fontSize = 13.sp) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.deleteUpcomingItem(item); confirmDelete = null }) {
+                    Text("Delete", color = c.expense, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = null }) { Text("Cancel", color = c.textSecondary) }
+            },
+            modifier = Modifier.dialogOutline(c),
+            containerColor = c.dialogBg
+        )
+    }
+
+    if (showEditor) {
+        val editing = editorItem
+        UpcomingEditorDialog(
+            existing = editing,
+            customCats = customCats,
+            onSave = { title, amount, category, type, frequency, dueDate, note ->
+                viewModel.saveUpcomingItem(editing, title, amount, category, type, frequency, dueDate, note)
+                showEditor = false
+                editorItem = null
+            },
+            onDelete = editing?.let { item -> { confirmDelete = item; showEditor = false; editorItem = null } },
+            onDismiss = { showEditor = false; editorItem = null }
+        )
+    }
+}
+
+@Composable
+private fun UpcomingRow(
+    row: UpcomingRowData,
+    decFormat: DecimalFormat,
+    customCats: List<CustomCategory>,
+    todayStart: Long,
+    onClick: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val cat = remember(row.category, customCats) { CategoryResolver.resolve(row.category, customCats) }
+    val isIncome = row.type == "INCOME"
+    val completed = row.entry != null
+    val overdue = !completed && row.due < todayStart
+    val tomorrowStart = remember(todayStart) { Calendar.getInstance().apply { timeInMillis = todayStart; add(Calendar.DAY_OF_YEAR, 1) }.timeInMillis }
+    val dayAfterStart = remember(todayStart) { Calendar.getInstance().apply { timeInMillis = todayStart; add(Calendar.DAY_OF_YEAR, 2) }.timeInMillis }
+    val dueLabel = when {
+        completed -> "${upcomingDayLabel(row.due)} ✓"
+        overdue -> "Due ${upcomingDayLabel(row.due)}"
+        row.due < tomorrowStart -> "Today"
+        row.due < dayAfterStart -> "Tomorrow"
+        else -> upcomingDayLabel(row.due)
+    }
+    val status = if (completed) (if (isIncome) "Received · " else "Paid · ") else ""
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(20.dp))
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(row.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(2.dp))
+            Text(
+                status + upcomingRepeatLabel(row.frequency) + " · " + cat.displayName,
+                fontSize = 11.sp,
+                color = c.textTertiary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Column(horizontalAlignment = Alignment.End) {
+            AmountText(
+                (if (isIncome) "+" else "-") + decFormat.format(row.amount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 14.sp,
+                color = if (isIncome) c.income else c.expense,
+                maxLines = 1
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                dueLabel,
+                fontSize = 10.sp,
+                color = if (overdue) c.expense else c.textTertiary,
+                fontWeight = if (overdue) FontWeight.Bold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+/** Once-a-day in-app reminder listing Upcoming items that are past their date and not marked done. */
+@Composable
+private fun OverdueReminderDialog(
+    viewModel: FinanceViewModel,
+    items: List<RecurringTransaction>,
+    onView: () -> Unit,
+    onLater: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle()
+    val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
+    val todayStart = remember { UpcomingSchedule.startOfDay(System.currentTimeMillis()) }
+    val rows = remember(items) { items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { item to it } } }
+    val maxRows = 5
+    ModernDialogFrame(
+        title = if (rows.size == 1) "1 overdue item" else "${rows.size} overdue items",
+        icon = Icons.Default.Event,
+        iconColor = c.expense,
+        onDismiss = onLater,
+        actions = {
+            Spacer(Modifier.weight(1f))
+            Button(
+                onClick = onLater,
+                colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Later", fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = onView,
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("View", fontWeight = FontWeight.Bold)
+            }
+        }
+    ) {
+        Text("These are past their date and not marked as paid or received yet.", fontSize = 13.sp, color = c.textSecondary)
+        Column {
+            rows.take(maxRows).forEach { (item, due) ->
+                val isIncome = item.type == "INCOME"
+                val cat = CategoryResolver.resolve(item.category, customCats)
+                // Rounded so a 23 or 25 hour daylight-saving day still counts as one day.
+                val daysAgo = ((todayStart - UpcomingSchedule.startOfDay(due)) / 86_400_000.0).roundToInt().coerceAtLeast(1)
+                Row(modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(item.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "${if (isIncome) "Expected" else "Due"} ${upcomingDayLabel(due)}, " +
+                                (if (daysAgo == 1) "1 day ago" else "$daysAgo days ago"),
+                            fontSize = 11.sp,
+                            color = c.expense
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    AmountText(
+                        (if (isIncome) "+" else "-") + decFormat.format(item.amount),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 14.sp,
+                        color = if (isIncome) c.income else c.expense,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        if (rows.size > maxRows) {
+            Text("And ${rows.size - maxRows} more.", fontSize = 12.sp, color = c.textTertiary)
+        }
+    }
+}
+
+@Composable
+private fun UpcomingEditorDialog(
+    existing: RecurringTransaction?,
+    customCats: List<CustomCategory>,
+    onSave: (title: String, amount: Double, category: String, type: String, frequency: String, dueDate: Long, note: String?) -> Unit,
+    onDelete: (() -> Unit)?,
+    onDismiss: () -> Unit
+) {
+    val c = LocalAppColors.current
+    val context = LocalContext.current
+    var type by remember { mutableStateOf(if (existing?.type == "INCOME") "INCOME" else "EXPENSE") }
+    var title by remember { mutableStateOf(existing?.title ?: "") }
+    var amountText by remember {
+        mutableStateOf(existing?.amount?.let { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } ?: "")
+    }
+    var category by remember { mutableStateOf(existing?.category ?: "OTHERS") }
+    var frequency by remember { mutableStateOf(existing?.frequency?.takeIf { it in UpcomingSchedule.FREQUENCIES } ?: "MONTHLY") }
+    // The date shown is the NEXT due date — saving restarts the schedule from it.
+    var dueDate by remember {
+        mutableStateOf(existing?.let { UpcomingSchedule.nextDue(it) ?: it.startDate } ?: UpcomingSchedule.startOfDay(System.currentTimeMillis()))
+    }
+    var note by remember { mutableStateOf(existing?.note ?: "") }
+    var showCategoryPicker by remember { mutableStateOf(false) }
+    val categoriesForType = remember(type, customCats) { CategoryResolver.getAll(customCats).filter { it.type == type } }
+    val selectedCat = remember(category, customCats) { CategoryResolver.resolve(category, customCats) }
+    val amount = amountText.replace(",", "").trim().toDoubleOrNull()
+    val canSave = title.isNotBlank() && amount != null && amount > 0.0
+    val pickerCtx = remember(c.isDark, context) {
+        android.view.ContextThemeWrapper(context, if (c.isDark) android.R.style.Theme_Material_Dialog else android.R.style.Theme_Material_Light_Dialog)
+    }
+    val fieldColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = c.text,
+        unfocusedTextColor = c.text,
+        focusedBorderColor = c.accent,
+        unfocusedBorderColor = c.border,
+        focusedLabelColor = c.accent,
+        unfocusedLabelColor = c.textSecondary,
+        cursorColor = c.accent
+    )
+
+    ModernDialogFrame(
+        title = if (existing == null) "New upcoming" else "Edit upcoming",
+        icon = Icons.Default.Event,
+        iconColor = c.accent,
+        onDismiss = onDismiss,
+        actions = {
+            if (onDelete != null) {
+                TextButton(onClick = onDelete) { Text("Delete", color = c.expense, fontWeight = FontWeight.Bold) }
+            }
+            Spacer(Modifier.weight(1f))
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = c.text.copy(alpha = 0.10f), contentColor = c.text),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Cancel", fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = { onSave(title.trim(), amount ?: 0.0, category, type, frequency, dueDate, note.trim().ifBlank { null }) },
+                enabled = canSave,
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        }
+    ) {
+        Surface(
+            color = c.panelBg,
+            shape = RoundedCornerShape(percent = 50),
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row {
+                listOf("EXPENSE" to "Expense", "INCOME" to "Income").forEach { (key, label) ->
+                    val selected = type == key
+                    Text(
+                        label,
+                        color = if (selected) c.bg else c.textSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(if (selected) (if (key == "INCOME") c.income else c.expense) else Color.Transparent)
+                            .clickable {
+                                if (type != key) {
+                                    type = key
+                                    category = if (key == "INCOME") "INCOME_OTHERS" else "OTHERS"
+                                }
+                            }
+                            .padding(vertical = 9.dp)
+                    )
+                }
+            }
+        }
+        OutlinedTextField(
+            value = title,
+            onValueChange = { title = it },
+            label = { Text("Title") },
+            placeholder = { Text(if (type == "INCOME") "e.g. Salary" else "e.g. Monthly rent", color = c.textTertiary) },
+            singleLine = true,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        // Typed in the expense or income color, like the amount in Edit Transaction.
+        val amountColor = if (type == "INCOME") c.income else c.expense
+        OutlinedTextField(
+            value = amountText,
+            onValueChange = { v -> amountText = v.filter { it.isDigit() || it == '.' || it == ',' } },
+            label = { Text("Amount (₹)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 18.sp, fontWeight = FontWeight.ExtraBold, color = amountColor),
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = amountColor,
+                unfocusedTextColor = amountColor,
+                focusedBorderColor = amountColor,
+                unfocusedBorderColor = amountColor.copy(alpha = 0.5f),
+                focusedLabelColor = amountColor,
+                unfocusedLabelColor = amountColor.copy(alpha = 0.7f),
+                cursorColor = amountColor
+            ),
+            modifier = Modifier.fillMaxWidth()
+        )
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = selectedCat.displayName,
+                onValueChange = {},
+                readOnly = true,
+                label = { Text("Category") },
+                leadingIcon = { Icon(selectedCat.icon, contentDescription = null, tint = selectedCat.color, modifier = Modifier.size(18.dp)) },
+                trailingIcon = { Icon(Icons.Default.ExpandMore, contentDescription = null, tint = c.textSecondary) },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth()
+            )
+            // Invisible overlay to intercept taps (a readOnly TextField doesn't fire onClick)
+            Box(modifier = Modifier.matchParentSize().clickable { showCategoryPicker = true })
+        }
+        Column {
+            Text("DUE DATE", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+            Spacer(Modifier.height(4.dp))
+            OutlinedButton(
+                onClick = {
+                    val cal = Calendar.getInstance().apply { timeInMillis = dueDate }
+                    DatePickerDialog(pickerCtx, { _, y, m, d ->
+                        dueDate = Calendar.getInstance().apply { clear(); set(y, m, d) }.timeInMillis
+                    }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, c.accent.copy(alpha = 0.5f)),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.CalendarToday, contentDescription = null, modifier = Modifier.size(14.dp), tint = c.accent)
+                Spacer(Modifier.width(6.dp))
+                Text(SimpleDateFormat("EEE, d MMM yyyy", Locale.getDefault()).format(Date(dueDate)), fontSize = 13.sp)
+            }
+        }
+        Column {
+            Text("REPEATS", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(UpcomingSchedule.ONCE to "One-time", "WEEKLY" to "Weekly", "MONTHLY" to "Monthly", "YEARLY" to "Yearly").forEach { (key, label) ->
+                    val selected = frequency == key
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                        color = if (selected) c.accent else c.textSecondary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) c.accent.copy(alpha = 0.12f) else Color.Transparent)
+                            .border(1.dp, if (selected) c.accent else c.border, RoundedCornerShape(10.dp))
+                            .clickable { frequency = key }
+                            .padding(vertical = 8.dp)
+                    )
+                }
+            }
+        }
+        OutlinedTextField(
+            value = note,
+            onValueChange = { note = it },
+            label = { Text("Note (optional)") },
+            maxLines = 3,
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+
+    if (showCategoryPicker) {
+        CategorySelectionDialog(
+            categories = categoriesForType,
+            selectedCategoryName = category,
+            clearCategoryName = if (type == "INCOME") "INCOME_OTHERS" else "OTHERS",
+            onSelect = { category = it; showCategoryPicker = false },
+            onDismiss = { showCategoryPicker = false }
+        )
+    }
 }

@@ -26,7 +26,7 @@ object SmsParser {
 
     // parseOffline() runs a 12-step pipeline. Private helpers below handle each concern:
     //   1  Header validation   — only -S / -T senders allowed
-    //   2  Hard exclusions     — OTP, beneficiary ack, bill-due, requests, balance expiry
+    //   2  Hard exclusions     — OTP, beneficiary ack, bill-due, requests, money-not-moved notices, balance expiry
     //   3  Balance-update      — early-exit for balance-notification SMS
     //   4  Special wallets     — Apay, NeuCoins, EPFO (no standard last-4 ref)
     //   5  Soft validation     — bypassable filters (promo, reminder, utility check)
@@ -67,6 +67,7 @@ object SmsParser {
         }
         if (isBillDueSms(lowerBody))        { Log.d(TAG, "Excluded: bill-due"); return null }
         if (isPaymentRequestSms(lowerBody)) { Log.d(TAG, "Excluded: payment request"); return null }
+        if (isUnconfirmedMoneyNotice(lowerBody)) { Log.d(TAG, "Excluded: no money has moved (AutoPay/scheduled notice)"); return null }
         // "Balance expire" is meant to catch reminder spam like "your points will expire,
         // use them now" — but plenty of REAL wallet-credit SMS (e.g. Zomato Money, gift
         // cards, promo balance) also mention an expiry date as routine T&C text right next
@@ -223,6 +224,77 @@ object SmsParser {
         lower.contains("requested money") || lower.contains("request to pay") ||
         lower.contains("pay using link") || lower.contains("collect request") ||
         lower.contains("has requested") || lower.contains("requested to pay")
+
+    // ─── Strict check: has money actually moved? ─────────────────────────────────
+    // Banks also text about money that hasn't moved: AutoPay and standing-instruction alerts
+    // ("…Rs.32638 will be deducted from your A/C 9553 on 18/DEC/2026. Ignore if paid"), pre-debit
+    // and scheduled-debit notices, announced refunds, and AutoPay set-up, change or failure
+    // messages. They carry an amount, an account and a transaction word, so without this check
+    // they'd be imported as an expense or income.
+
+    /** A debit or credit that is only announced ("will be deducted", "to be debited", "is scheduled"). */
+    private val ANNOUNCED_MONEY_REGEX = Regex(
+        "\\b(?:will|shall|would)\\s+(?:now\\s+)?(?:be|get)\\s+(?:auto[\\s-]?)?(?:debited|deducted|charged|paid|processed|presented|" +
+            "collected|executed|transferred|credited|refunded|deposited|reversed)\\b" +
+            "|\\b(?:will|shall)\\s+(?:auto[\\s-]?)?(?:debit|deduct|charge|collect)\\b" +
+            "|\\bto\\s+be\\s+(?:auto[\\s-]?)?(?:debited|deducted|charged|paid|processed|presented|executed|credited)\\b" +
+            "|\\b(?:is|are|has\\s+been)\\s+scheduled\\b|\\bscheduled\\s+(?:for\\s+)?(?:auto[\\s-]?)?(?:debit|deduction|payment)\\b" +
+            "|\\bdue\\s+for\\s+(?:auto[\\s-]?)?(?:debit|deduction|payment)\\b"
+    )
+
+    /** Reminder wording that a completed transaction never needs. */
+    private val REMINDER_WORDING_REGEX = Regex(
+        "\\bignore\\s+(?:this\\s+(?:message|msg|sms|alert|reminder)\\s+)?if\\s+(?:you\\s+have\\s+)?(?:already\\s+)?(?:paid|done|made)\\b" +
+            "|\\bif\\s+(?:you\\s+have\\s+)?(?:already\\s+)?paid\\b" +
+            "|\\b(?:maintain|ensure|keep)\\s+(?:a\\s+)?(?:sufficient|adequate|enough)\\s+(?:balance|funds)\\b" +
+            "|\\bpre[\\s-]?debit\\b|\\badvance\\s+(?:debit\\s+)?(?:intimation|notice|notification)\\b" +
+            "|\\bupcoming\\s+(?:auto[\\s-]?pay|debit|deduction|payment|transaction|emi|bill)\\b" +
+            // Average / minimum balance alerts: "Avg. bal. maintained as on 10-DEC-26: Rs 3055.48 Avoid
+            // non-maintenance charges by maintaining Avg. bal. of Rs 5000" (the amount is a balance, not money moved).
+            "|\\b(?:avg\\.?|average)\\s*(?:monthly\\s+|quarterly\\s+)?bal(?:ance)?\\.?\\s+(?:maintained|as\\s+on)\\b" +
+            "|\\bmaintain(?:ing)?\\s+(?:an?\\s+|the\\s+)?(?:avg\\.?|average|minimum|min\\.?)\\s*(?:monthly\\s+|quarterly\\s+)?bal(?:ance)?\\b" +
+            "|\\bavoid\\s+(?:non[\\s-]?maintenance\\s+)?charges\\b"
+    )
+
+    /** AutoPay, standing instruction, e-mandate / e-NACH and auto-debit messages. */
+    private val AUTOPAY_REGEX = Regex(
+        "\\bauto[\\s-]?pay\\b|\\bauto[\\s-]?debit\\b|\\bstanding\\s+instruction|\\be[\\s-]?mandate\\b|\\be[\\s-]?nach\\b"
+    )
+
+    /** Money that moved: a past-tense transaction verb, or the transaction reported as done. */
+    private val COMPLETED_MONEY_REGEX = Regex(
+        "\\b(?:debited|deducted|spent|charged|withdrawn|credited|received|sent|paid|transferred|refunded|deposited)\\b" +
+            "|\\b(?:has|have)\\s+been\\s+(?:successfully\\s+)?(?:made|done|completed|executed|processed)\\b" +
+            "|\\b(?:was|were|is)\\s+(?:successfully\\s+)?(?:made|done|completed|executed|processed)\\b" +
+            "|\\b(?:executed|processed|completed)\\s+successfully\\b"
+    )
+    private val SUCCESS_REGEX = Regex("\\bsuccessful(?:ly)?\\b")
+
+    /** An AutoPay being set up, changed or cancelled, or a failure: "successful(ly)" then says
+     *  nothing about money moving ("AutoPay … set up successfully"). */
+    private val NOT_A_PAYMENT_REGEX = Regex(
+        "\\b(?:registered|registration|set\\s*up|created|activated|enabled|approved|modified|updated|revoked|" +
+            "cancell?ed|paused|resumed|declined|rejected|failed|unsuccessful)\\b"
+    )
+
+    /**
+     * True for an SMS about money that hasn't moved: it only announces a debit or credit, reads
+     * like a reminder, or is an AutoPay / standing instruction / e-mandate message that doesn't
+     * confirm a payment. One that also reports a completed transaction is kept, e.g. "Rs.500 spent
+     * at Amazon… Reward points will be credited in 3 days" or "AutoPay … executed successfully".
+     * The "autopay" inclusion keyword stays (some banks' AutoPay success SMS have no other
+     * transaction word), but this check runs first, so it can't let a reminder in.
+     */
+    private fun isUnconfirmedMoneyNotice(lower: String): Boolean {
+        val announced = ANNOUNCED_MONEY_REGEX.containsMatchIn(lower) || REMINDER_WORDING_REGEX.containsMatchIn(lower)
+        if (!announced && !AUTOPAY_REGEX.containsMatchIn(lower)) return false
+        // Looks for a completed transaction only in what's left once the announcements are
+        // removed, so "will be deducted" or "ignore if paid" can't count as one.
+        val rest = REMINDER_WORDING_REGEX.replace(ANNOUNCED_MONEY_REGEX.replace(lower, " "), " ")
+        val completed = COMPLETED_MONEY_REGEX.containsMatchIn(rest) ||
+            (SUCCESS_REGEX.containsMatchIn(rest) && !NOT_A_PAYMENT_REGEX.containsMatchIn(rest))
+        return !completed
+    }
 
     private fun isPromoOrReminderSms(lower: String): Boolean {
         val isPromo =
@@ -585,6 +657,35 @@ object SmsParser {
         return if (m != null) text.substring(0, m.range.first).trimEnd() else text
     }
 
+    // Bank-transfer credits laid out as "NEFT Cr-<IFSC>-<sender>-<beneficiary>-<reference>", e.g.
+    // HDFC's "for NEFT Cr-ABCD0123456-SALARYPAYMENTFORNOV2 Acme Corp (India)-RAVI K-ABCDH00012345678":
+    // the sender field is the payee (the beneficiary is the account holder). The code before it is
+    // usually an 11-character IFSC, but any short alphanumeric code is accepted.
+    private val BANK_TRANSFER_CREDIT_REGEX = Regex("\\b(?:NEFT|IMPS|RTGS)\\s*Cr-[A-Z0-9]{4,15}-([^-]+)-", RegexOption.IGNORE_CASE)
+
+    // A salary remark the sender put in front of its name, spaced or run together
+    // ("SALARYPAYMENTFORNOV2", "SALARY FOR NOVEMBER 2026", "SAL NOV26").
+    private val SALARY_REMARK_PREFIX_REGEX = Regex(
+        "^SAL(?:ARY)?\\s*(?:PAYMENT|PAY|CREDIT|CR)?\\s*(?:FOR\\s*)?(?:THE\\s*MONTH\\s*(?:OF\\s*)?)?" +
+            "(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)[A-Z]*\\s*\\d{0,4}\\s+",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * The sender's name from a "NEFT/IMPS/RTGS Cr-<IFSC>-<sender>-..." credit, without a leading
+     * salary remark and title-cased ("Acme Corp (India)"), or null for other layouts.
+     * The employer's name stays the same every month, so learned categories and Merchant → Category
+     * rules keep matching (the salary itself is still picked up from the body by inferCategory).
+     */
+    private fun bankTransferCreditPayee(body: String): String? {
+        val cleanBody = body.replace("\\s+".toRegex(), " ").trim()
+        val sender = BANK_TRANSFER_CREDIT_REGEX.find(cleanBody)?.groupValues?.get(1)?.trim() ?: return null
+        val name = SALARY_REMARK_PREFIX_REGEX.replace(sender, "").trim().ifEmpty { sender }
+        if (name.length < 3) return null
+        val titled = Regex("(^|[\\s(/&.])([a-z])").replace(name.lowercase()) { it.groupValues[1] + it.groupValues[2].uppercase() }
+        return if (titled.length <= 45) titled else titled.take(45).substringBeforeLast(' ')
+    }
+
     private fun extractPayeeTitle(cleanBodyRaw: String, lowerBodyRaw: String, rawBodyRaw: String, type: String, bankName: String): String {
         val cleanBody = stripTrailingBoilerplate(cleanBodyRaw)
         val lowerBody = cleanBody.lowercase()
@@ -596,11 +697,18 @@ object SmsParser {
             if (m.find()) return m.group(1) ?: ""
         }
 
+        // Priority 2: the sender of a "NEFT/IMPS/RTGS Cr-<IFSC>-<sender>-..." credit — the generic
+        // extraction below would read "for NEFT Cr-..." and give up, leaving "<bank> Transfer".
+        if (type == "INCOME") bankTransferCreditPayee(cleanBody)?.let { return it }
+
         // Scrub noise: card/account refs, verb+amount pairs, standalone amounts, date strings
         var payeeBody = lowerBody
         payeeBody = payeeBody.replace("(?:spent on|from)\\s+(?:your\\s+)?(?:[a-zA-Z0-9\\s]+)?(?:card|credit card|debit card|acc|account|a/c|bank|acct)\\s*(?:a/c|acc|card)?\\s*(?:ending with|ending in|ending at|ending|ended with|ended|at|with)?\\s*[xX*\\s-]*\\d{3,4}".toRegex(), "")
         payeeBody = payeeBody.replace("(?:a/c|\\bac\\b)\\.?\\s*(?:no\\.?)?\\s*[xX*\\s-]*\\d{3,4}\\s*(?:debited|spent|paid|received|charged|credited|sent|withdrawn|transfer|transferred|deducted|has been|is)?".toRegex(), "")
         payeeBody = payeeBody.replace("(?:debited|credited|spent|paid|received|sent|withdrawn)\\s+(?:by|for|of)?\\s*(?:rs\\.?\\s*)?\\d+(?:\\.\\d+)?".toRegex(), "")
+        // The "by <amount>" left once "A/C x5300 debited" is scrubbed above (SBI's "debited by 110.0 … trf to
+        // <payee>"): its "by" would otherwise be read as the payee's preposition, giving "Trf To <payee>".
+        payeeBody = payeeBody.replace("\\bby\\s+(?:rs\\.?\\s*|inr\\s*)?\\d[\\d,]*(?:\\.\\d+)?".toRegex(), "")
         payeeBody = payeeBody.replace("(?:rs\\.?\\s*)?\\d+(?:\\.\\d+)?".toRegex(), "")
         payeeBody = payeeBody.replace("on\\s+date\\s+[a-zA-Z0-9/.-]+".toRegex(), "")
         payeeBody = payeeBody.replace("dated\\s+[a-zA-Z0-9/.-]+".toRegex(), "")
@@ -656,6 +764,12 @@ object SmsParser {
 
     // ─── Category inference ───────────────────────────────────────────────────────
 
+    /** Fruit-shop chains (Pazhamudhir Cholai and its spellings in bank SMS). */
+    private val FRUIT_SHOP_NAMES = listOf("palamuthir", "pazhamudhir", "pazhamudir", "pazhamuthir", "palamudhir", "palamudir")
+
+    /** Ola as a word ("OLA CABS", "Olacabs"), not the letters inside a longer name such as "PALAMUTHIRCHOLAI". */
+    private val OLA_WORD_REGEX = Regex("\\bola(?:cabs?)?\\b")
+
     private fun inferCategory(type: String, titleText: String, lowerBody: String, amount: Double): ExpenseCategory {
         val t = titleText.lowercase()
         if (type == "INCOME") return when {
@@ -678,6 +792,9 @@ object SmsParser {
             else                                                     -> ExpenseCategory.INCOME_OTHERS
         }
         return when {
+            // Fruit-shop chains, checked first: "PALAMUTHIRCHOLAI" contains "ola" and used to be filed under Transport.
+            FRUIT_SHOP_NAMES.any { t.contains(it) } -> ExpenseCategory.FRUITS
+
             t.contains("tea") || t.contains("stall") || t.contains("cafe") ||
                 (amount == 10.0 || amount == 12.0 || amount == 15.0 || amount == 18.0
                 || amount == 20.0) -> ExpenseCategory.SOFT_HOT_DRINKS
@@ -714,7 +831,7 @@ object SmsParser {
                 (t.contains("store") && !t.contains("playstore") && !t.contains("play store")) ||
                 lowerBody.contains("supermarket") -> ExpenseCategory.GROCERIES
 
-            t.contains("uber") || t.contains("lyft") || t.contains("ola") ||
+            t.contains("uber") || t.contains("lyft") || OLA_WORD_REGEX.containsMatchIn(t) ||
                 t.contains("rapido") || t.contains("taxi") || t.contains("cab") ||
                 t.contains("metro") || lowerBody.contains("transit") -> ExpenseCategory.TRANSPORT
 
@@ -761,7 +878,8 @@ object SmsParser {
 
             t.contains("donation") || t.contains("donate") || t.contains("charity") || t.contains("ngo") -> ExpenseCategory.DONATION
 
-            t.contains("fruit") || t.contains("market") || t.contains("banana") -> ExpenseCategory.FRUITS
+            t.contains("fruit") || t.contains("market") || t.contains("banana") ||
+                t.contains("vegetable") || t.contains("veggies") -> ExpenseCategory.FRUITS
 
             t.contains("bike") || t.contains("motorcycle") || t.contains("two wheeler") ||
                 t.contains("garage") || t.contains("automobile") || t.contains("mechanic") ||

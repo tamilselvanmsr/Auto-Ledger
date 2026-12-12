@@ -49,9 +49,15 @@ data class AppColors(
     val flatBg: Color = Color.Unspecified,      // screen bg in flat/borderless mode
     val flatCardBg: Color = Color.Transparent,  // card bg in flat mode (default = transparent)
     val regularCardBg: Color = Color.Unspecified, // card bg outside flat mode (Unspecified = surface)
+    val popupBg: Color = Color.Unspecified,     // pop-up window bg (Unspecified = surface)
     val isBorderless: Boolean = false
 ) {
     val cardBg: Color get() = if (isBorderless) flatCardBg else if (regularCardBg != Color.Unspecified) regularCardBg else surface
+    /** Background for pop-up windows (dialogs, sheets): [popupBg] when the theme sets one, else [surface]. */
+    val dialogBg: Color get() = if (popupBg != Color.Unspecified) popupBg else surface
+    /** Thin neutral outline for floating pop-ups drawn in the page color ([popupBg]), so their edges
+     *  stay visible over the dimmed screen; null when the pop-up already stands out on its own. */
+    val dialogOutline: Color? get() = if (popupBg != Color.Unspecified) text.copy(alpha = 0.14f) else null
     /** In-page boxes (headline boxes, pill toggles, empty states) that stay a solid [surface]
      *  in flat mode, where [cardBg] is transparent, but follow [cardBg] in regular style. */
     val panelBg: Color get() = if (isBorderless) surface else cardBg
@@ -95,7 +101,10 @@ fun darkAppColors(flat: Boolean = false) = AppColors(
     flatBg        = Color(0xFF060A12),
     // Regular-style cards use the same page bg as flat mode (no fill of their own) and keep
     // their borders; overlays keep the solid surface above so they still stand out.
-    regularCardBg = Color(0xFF060A12)
+    regularCardBg = Color(0xFF060A12),
+    // Pop-up windows (dialogs, editors, sheets) use the page background too instead of the navy
+    // surface, which read as blue-blended; a thin outline (dialogOutline) keeps their edges visible.
+    popupBg       = Color(0xFF060A12)
 )
 
 fun lightAppColors() = AppColors(

@@ -66,32 +66,53 @@ fun matchesMerchantPattern(title: String, pattern: String): Boolean {
 }
 
 /**
+ * A Merchant -> Category rule. [type] is the target category's type ("EXPENSE" or "INCOME");
+ * rules saved before income categories were selectable have no stored type and are expense rules.
+ */
+data class MerchantCategoryRule(val pattern: String, val category: String, val type: String = "EXPENSE")
+
+/** Parses the `merchant_category_rules` JSON (also embedded in backups); malformed entries are skipped. */
+fun parseMerchantCategoryRules(json: String?): List<MerchantCategoryRule> = try {
+    val arr = org.json.JSONArray(json ?: "[]")
+    (0 until arr.length()).mapNotNull { i ->
+        val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+        val pattern = obj.optString("pattern", "")
+        val category = obj.optString("category", "")
+        if (pattern.isBlank() || category.isBlank()) return@mapNotNull null
+        val type = obj.optString("type", "").uppercase()
+        MerchantCategoryRule(pattern, category, if (type == "INCOME") "INCOME" else "EXPENSE")
+    }
+} catch (e: Exception) {
+    emptyList()
+}
+
+fun merchantCategoryRulesToJson(rules: List<MerchantCategoryRule>): String {
+    val arr = org.json.JSONArray()
+    rules.forEach { r -> arr.put(org.json.JSONObject().put("pattern", r.pattern).put("category", r.category).put("type", r.type)) }
+    return arr.toString()
+}
+
+/**
  * Loads the user's saved Merchant -> Category rules directly from SharedPreferences.
  * Used by the live [com.example.receiver.SmsReceiver] (a BroadcastReceiver with no ViewModel
  * access) so background-received SMS get the same category overrides that FinanceViewModel's
  * Scan Inbox / Scan Wallets buttons already apply — previously only those in-app scans
  * consulted the rules, so live SMS silently ignored active Merchant -> Category rules.
  */
-fun loadMerchantCategoryRules(context: android.content.Context): List<Pair<String, String>> {
+fun loadMerchantCategoryRules(context: android.content.Context): List<MerchantCategoryRule> {
     val prefs = context.getSharedPreferences("finance_settings", android.content.Context.MODE_PRIVATE)
-    val json = prefs.getString("merchant_category_rules", "[]") ?: "[]"
-    return try {
-        val arr = org.json.JSONArray(json)
-        (0 until arr.length()).map { i ->
-            val obj = arr.getJSONObject(i)
-            obj.getString("pattern") to obj.getString("category")
-        }
-    } catch (e: Exception) {
-        emptyList()
-    }
+    return parseMerchantCategoryRules(prefs.getString("merchant_category_rules", "[]"))
 }
 
-/** Returns the overriding category name if any merchant rule matches the title, else null. */
-fun applyMerchantRulesToCategory(title: String, rules: List<Pair<String, String>>): String? {
-    for ((pattern, category) in rules) {
-        if (matchesMerchantPattern(title, pattern)) return category
-    }
-    return null
+/**
+ * Returns the overriding category name for a transaction titled [title] of type [txType], or null.
+ * Incoming money (INCOME) tries income rules first, then falls back to expense rules — exactly how
+ * every rule behaved before income rules existed — while all other types only use expense rules,
+ * so an income rule (e.g. "acme" -> Salary) never re-categorizes a payment to the same merchant.
+ */
+fun applyMerchantRulesToCategory(title: String, txType: String, rules: List<MerchantCategoryRule>): String? {
+    fun firstMatch(ruleType: String) = rules.firstOrNull { it.type == ruleType && matchesMerchantPattern(title, it.pattern) }?.category
+    return if (txType == "INCOME") firstMatch("INCOME") ?: firstMatch("EXPENSE") else firstMatch("EXPENSE")
 }
 
 fun isDuplicateImportedTransaction(

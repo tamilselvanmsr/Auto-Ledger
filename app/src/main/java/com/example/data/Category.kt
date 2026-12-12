@@ -84,7 +84,7 @@ enum class ExpenseCategory(
     REWARDS("Rewards",                 Icons.Default.MilitaryTech,    Color(0xFF76FF03), "INCOME"),
     COINS("Coins",                     Icons.Default.Savings,         Color(0xFFD500F9), "INCOME"),
     UPI("UPI",                         Icons.Default.QrCode,          Color(0xFF40C4FF), "INCOME"),
-    BORROWED_MONEY("Borrowed Money",   Icons.Default.CallReceived,    Color(0xFF00E676), "INCOME"),
+    BORROWED_MONEY("Repayment",        Icons.Default.CallReceived,    Color(0xFF00E676), "INCOME"),
     INTEREST("Interest",               Icons.Default.ShowChart,       Color(0xFF00E5FF), "INCOME"),
     REIMBURSEMENT("Reimbursement",     Icons.Default.CurrencyExchange, Color(0xFFFF1744), "INCOME"),
     DIVIDEND("Dividend",               Icons.Default.Paid,            Color(0xFF651FFF), "INCOME"),
@@ -134,12 +134,6 @@ data class DisplayCategory(
  * transactions.
  */
 object CategoryResolver {
-
-    /**
-     * Category names that are kept in the enum only for DB backward-compatibility.
-     * They are never shown in any picker or list.
-     */
-    val BUILTIN_HIDDEN = setOf<String>()
 
     // ── Icon name → vector mapping ────────────────────────────────────────────
     //
@@ -398,7 +392,7 @@ object CategoryResolver {
      * - A custom override of a built-in replaces it **in the same position** in the list,
      *   applying the user's icon/color while keeping the canonical enum key as [DisplayCategory.name].
      * - Brand-new user-created categories (no matching enum entry) are appended at the end.
-     * - Categories hidden by the user (iconName = "hidden:…") or by [BUILTIN_HIDDEN] are excluded.
+     * - Categories hidden by the user (iconName = "hidden:…") are excluded.
      * - The list is guaranteed to have no duplicate names (case-insensitive).
      */
     fun getAll(customList: List<CustomCategory>): List<DisplayCategory> {
@@ -438,7 +432,7 @@ object CategoryResolver {
         // 1. Walk enum in declaration order; apply override in-place when present
         ExpenseCategory.entries.forEach { std ->
             val key = std.name.lowercase()
-            if (hiddenKeys.contains(key) || BUILTIN_HIDDEN.contains(key)) return@forEach
+            if (hiddenKeys.contains(key)) return@forEach
 
             result.add(
                 standardOverrides[key] ?: DisplayCategory(

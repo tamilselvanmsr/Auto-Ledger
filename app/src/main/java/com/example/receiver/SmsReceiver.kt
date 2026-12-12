@@ -13,6 +13,7 @@ import com.example.data.TransactionEntry
 import com.example.utils.SmsParser
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isDuplicateImportedTransaction
+import com.example.utils.isProActive
 import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
 import com.example.utils.inferSmsCardKind
@@ -27,6 +28,9 @@ class SmsReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != "android.provider.Telephony.SMS_RECEIVED") return
+        // Automatic tracking is a Pro feature: SMS that arrive while Pro is off (or once a trial or pass
+        // has run out) aren't imported; a Scan Inbox after upgrading picks them up.
+        if (!isProActive(context)) return
 
         val bundle = intent.extras ?: return
         try {
@@ -54,6 +58,8 @@ class SmsReceiver : BroadcastReceiver() {
                     if (parsed != null) {
                         val db = FinanceDatabase.getDatabase(context.applicationContext)
                         val dao = db.financeDao()
+                        // The first real SMS import replaces the sample data.
+                        com.example.utils.DemoData.clearIfActive(context.applicationContext, dao)
 
                         val targetTime = parsed.parsedTimestamp ?: timestampMillis
 
@@ -220,7 +226,7 @@ class SmsReceiver : BroadcastReceiver() {
                         }
                         if (!isDuplicate) {
                             val merchantRules = com.example.utils.loadMerchantCategoryRules(context)
-                            val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, merchantRules)
+                            val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, parsed.type, merchantRules)
                                 ?: parsed.category.name
                             val transaction = TransactionEntry(
                                 title = parsed.title,

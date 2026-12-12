@@ -12,6 +12,10 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(transaction: TransactionEntry)
 
+    /** [insertTransaction] that returns the new row id (used to remember the sample records). */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransactionReturningId(transaction: TransactionEntry): Long
+
     @Update
     suspend fun updateTransaction(transaction: TransactionEntry)
 
@@ -72,6 +76,10 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBudget(budget: BudgetEntry)
 
+    /** [insertBudget] that returns the new row id (used to remember the sample budgets). */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBudgetReturningId(budget: BudgetEntry): Long
+
     @Query("UPDATE transactions SET category = :newCategory WHERE TRIM(LOWER(title)) = TRIM(LOWER(:title)) AND id != :excludeId")
     suspend fun recategorizeByTitle(title: String, newCategory: String, excludeId: Int)
 
@@ -102,6 +110,9 @@ interface FinanceDao {
     @Query("UPDATE budgets SET category = :newCategory WHERE category = :oldCategory")
     suspend fun updateBudgetCategory(oldCategory: String, newCategory: String)
 
+    @Query("UPDATE recurring_transactions SET category = :newCategory WHERE category = :oldCategory")
+    suspend fun updateRecurringCategory(oldCategory: String, newCategory: String)
+
     @Query("DELETE FROM custom_categories WHERE id = :id")
     suspend fun deleteCustomCategoryById(id: Int)
 
@@ -118,11 +129,18 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertRecurringTransaction(recurring: RecurringTransaction)
 
+    /** [insertRecurringTransaction] that returns the new row id (used to remember the sample Upcoming items). */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertRecurringTransactionReturningId(recurring: RecurringTransaction): Long
+
     @Update
     suspend fun updateRecurringTransaction(recurring: RecurringTransaction)
 
     @Query("DELETE FROM recurring_transactions WHERE id = :id")
     suspend fun deleteRecurringTransactionById(id: Int)
+
+    @Query("DELETE FROM recurring_transactions")
+    suspend fun clearAllRecurringTransactions()
 
     // Accounts
     @Query("SELECT * FROM accounts ORDER BY name ASC")

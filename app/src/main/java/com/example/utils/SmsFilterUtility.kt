@@ -8,10 +8,12 @@ object SmsFilterUtility {
 
     // 1. Mandatory transaction inclusion keywords — single source of truth, also used by
     // SmsParser.hasTransactionKeywords() and the Auto-Scan Hub's reference card so all three
-    // can never drift out of sync with each other again.
+    // can never drift out of sync with each other again. "charged" (a card charge), not "charge":
+    // "charge" also matched fee warnings ("Avoid non-maintenance charges by maintaining…"), which
+    // then came in as an expense of whatever amount the alert mentioned.
     val INCLUSION_KEYWORDS = listOf(
         "debited", "credited", "spent", "received", "deducted", "sent", "paid",
-        "withdrawn", "withdrew", "transfer", "payment", "charge", "txn", "refund", "deposited",
+        "withdrawn", "withdrew", "transfer", "payment", "charged", "txn", "refund", "deposited",
         "salary", "autopay", "auto-pay", "added"
     )
 

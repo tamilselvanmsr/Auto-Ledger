@@ -3,6 +3,7 @@ package com.example.utils
 import com.example.computeWalletBalances
 import com.example.data.Account
 import com.example.data.CustomCategory
+import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
 import com.example.data.CategoryResolver
 import java.io.ByteArrayOutputStream
@@ -12,6 +13,10 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+
+/** Under the monthly overview of the Excel and PDF reports: Closing Balance isn't a total of the columns before it. */
+internal const val CLOSING_BALANCE_NOTE =
+    "Closing Balance: the actual balance of all accounts at month end, with Balance Syncs and manual changes."
 
 private data class MonthlyCategoryBreakdown(
     val name: String,
@@ -158,7 +163,9 @@ object ExcelExporter {
         accounts: List<Account>,
         customCategories: List<CustomCategory>,
         decimals: Int = 2,
-        indianFormat: Boolean = false
+        indianFormat: Boolean = false,
+        upcoming: List<RecurringTransaction> = emptyList(),
+        upcomingDone: List<UpcomingDoneEntry> = emptyList()
     ): ByteArray {
         val sections = buildMonthlySections(transactions, accounts, customCategories)
         val generatedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
@@ -308,6 +315,7 @@ object ExcelExporter {
         val totValInc = styles.xf(styles.font(12, bold = true, argb = "FF047857"), styles.fill("FFD1FAE5"), numFmtId = currencyFmt)
         val totValExp = styles.xf(styles.font(12, bold = true, argb = "FFBE123C"), styles.fill("FFFFE4E6"), numFmtId = currencyFmt)
         val grayPlainFill = styles.fill("FFF8FAFC")
+        val noteStyle = styles.xf(styles.font(10, bold = false, argb = "FF475569", italic = true), grayPlainFill, borderId = 0)
 
         // Category names stay plain black in the breakdown tables — only the amount is colored
         // (red for expense, green for income), so the two blocks read at a glance.
@@ -327,7 +335,7 @@ object ExcelExporter {
         summarySheet.addRow(
             CellV.Str("Month", hdrNavy), CellV.Str("Carry Over", hdrBlue),
             CellV.Str("Income", hdrTeal), CellV.Str("Expense", hdrPurp),
-            CellV.Str("Monthly Net", hdrBlue), CellV.Str("Grand Total", hdrNavy)
+            CellV.Str("Monthly Net", hdrBlue), CellV.Str("Closing Balance", hdrNavy)
         )
         sections.sortedByDescending { it.monthKey }.forEach { s ->
             val netStyle = if (s.net >= 0) amtInc else amtExp
@@ -351,6 +359,8 @@ object ExcelExporter {
             CellV.Num(grandInc - grandExp, if (grandInc >= grandExp) totValInc else totValExp),
             CellV.Empty()
         )
+        // Closing Balance isn't a sum of the columns before it, so say what it is.
+        summarySheet.addMergeRow(CLOSING_BALANCE_NOTE, noteStyle, 6)
         summarySheet.addSpacer()
         // Expense breakdown (cols A-C) and income breakdown (cols D-F) side by side, sharing
         // the same 6-column width as the monthly overview table above.
@@ -470,6 +480,73 @@ object ExcelExporter {
         }
         sheets += acctSheet
 
+        // ─── SHEET 3: Upcoming bills & income ─────────────────────────────────
+        // Planned items (never part of any balance above) by next due date, then the ones marked done.
+        val now = System.currentTimeMillis()
+        val planned = upcoming.filter { !it.autoLog }
+            .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { due -> item to due } }
+            .sortedBy { it.second }
+        if (planned.isNotEmpty() || upcomingDone.isNotEmpty()) {
+            val upSheet = SheetPlan("Upcoming")
+            upSheet.colWidths = listOf(14.0, 28.0, 20.0, 12.0, 22.0, 16.0)
+            upSheet.addMergeRow("Upcoming Bills & Income", title, 6)
+            upSheet.addMergeRow("Generated: $generatedAt \u00b7 planned items, not part of any balance", subtitle, 6)
+            upSheet.addSpacer()
+            fun rowStyle(isInc: Boolean, alt: Boolean) = if (isInc) (if (alt) rowAltInc else rowInc) else (if (alt) rowAltExp else rowExp)
+            fun dateStyle(isInc: Boolean, alt: Boolean) = if (isInc) (if (alt) dateAltInc else dateInc) else (if (alt) dateAltExp else dateExp)
+            fun amountStyle(isInc: Boolean, alt: Boolean) = if (isInc) (if (alt) amtAltInc else amtInc) else (if (alt) amtAltExp else amtExp)
+            if (planned.isNotEmpty()) {
+                upSheet.addMergeRow("Planned (${planned.size})", hdrBlue, 6)
+                upSheet.addRow(
+                    CellV.Str("Due Date", hdrNavy), CellV.Str("Title", hdrBlue), CellV.Str("Category", hdrBlue),
+                    CellV.Str("Repeats", hdrBlue), CellV.Str("Status", hdrBlue), CellV.Str("Amount", hdrBlue)
+                )
+                planned.forEachIndexed { idx, (item, due) ->
+                    val alt = idx % 2 != 0
+                    val isInc = item.type == "INCOME"
+                    upSheet.addRow(
+                        CellV.Num(excelSerialDate(due), dateStyle(isInc, alt)),
+                        CellV.Str(item.title, rowStyle(isInc, alt)),
+                        CellV.Str(CategoryResolver.resolve(item.category, customCategories).displayName, rowStyle(isInc, alt)),
+                        CellV.Str(UpcomingSchedule.repeatsLabel(item.frequency), rowStyle(isInc, alt)),
+                        CellV.Str(UpcomingSchedule.statusLabel(item.type, UpcomingSchedule.daysUntil(due, now)), rowStyle(isInc, alt)),
+                        CellV.Num(if (isInc) item.amount else -item.amount, amountStyle(isInc, alt))
+                    )
+                }
+                upSheet.addSpacer()
+                upSheet.addRow(
+                    CellV.Str("Bills to pay", totLbl),
+                    CellV.Num(-planned.filter { it.first.type != "INCOME" }.sumOf { it.first.amount }, totValExp)
+                )
+                upSheet.addRow(
+                    CellV.Str("Income expected", totLbl),
+                    CellV.Num(planned.filter { it.first.type == "INCOME" }.sumOf { it.first.amount }, totValInc)
+                )
+                upSheet.addSpacer()
+            }
+            if (upcomingDone.isNotEmpty()) {
+                val done = upcomingDone.sortedByDescending { it.doneAt }
+                upSheet.addMergeRow("Completed (${done.size})", hdrTeal, 6)
+                upSheet.addRow(
+                    CellV.Str("Due Date", hdrNavy), CellV.Str("Title", hdrBlue), CellV.Str("Category", hdrBlue),
+                    CellV.Str("Repeats", hdrBlue), CellV.Str("Marked Done", hdrBlue), CellV.Str("Amount", hdrBlue)
+                )
+                done.forEachIndexed { idx, entry ->
+                    val alt = idx % 2 != 0
+                    val isInc = entry.type == "INCOME"
+                    upSheet.addRow(
+                        CellV.Num(excelSerialDate(entry.dueDate), dateStyle(isInc, alt)),
+                        CellV.Str(entry.title, rowStyle(isInc, alt)),
+                        CellV.Str(CategoryResolver.resolve(entry.category, customCategories).displayName, rowStyle(isInc, alt)),
+                        CellV.Str(UpcomingSchedule.repeatsLabel(entry.frequency), rowStyle(isInc, alt)),
+                        CellV.Num(excelSerialDate(entry.doneAt), dateStyle(isInc, alt)),
+                        CellV.Num(if (isInc) entry.amount else -entry.amount, amountStyle(isInc, alt))
+                    )
+                }
+            }
+            sheets += upSheet
+        }
+
         // ─── PER-MONTH SHEETS ─────────────────────────────────────────────────
         val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 
@@ -582,7 +659,7 @@ object ExcelExporter {
             sheet.addSpacer()
             sheet.addRow(CellV.Str("Carry Over Balance", totLbl), CellV.Num(s.openingBalance, totVal))
             sheet.addRow(CellV.Str("Monthly Net", totLbl), CellV.Num(s.net, if (s.net >= 0) totValInc else totValExp))
-            sheet.addRow(CellV.Str("Grand Total", totLbl), CellV.Num(s.closingBalance, totVal))
+            sheet.addRow(CellV.Str("Closing Balance", totLbl), CellV.Num(s.closingBalance, totVal))
             sheets += sheet
         }
 

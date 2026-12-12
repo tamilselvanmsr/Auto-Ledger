@@ -85,6 +85,8 @@ class FinanceRepository(private val financeDao: FinanceDao) {
     suspend fun updateCategoryReferences(oldCategory: String, newCategory: String) {
         financeDao.updateTransactionCategory(oldCategory, newCategory)
         financeDao.updateBudgetCategory(oldCategory, newCategory)
+        // Upcoming items and recurring entries store the category key too.
+        financeDao.updateRecurringCategory(oldCategory, newCategory)
     }
 
     suspend fun recategorizeByTitle(title: String, newCategory: String, excludeId: Int) {
@@ -120,6 +122,10 @@ class FinanceRepository(private val financeDao: FinanceDao) {
 
     suspend fun deleteRecurringTransaction(id: Int) {
         financeDao.deleteRecurringTransactionById(id)
+    }
+
+    suspend fun clearRecurringTransactions() {
+        financeDao.clearAllRecurringTransactions()
     }
 
     // Accounts

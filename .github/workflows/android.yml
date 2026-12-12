@@ -36,9 +36,54 @@ jobs:
           name: AutoLedger-debug
           path: app/build/outputs/apk/debug/AutoLedger-debug.apk
 
+      - name: Fetch Robolectric Android runtime   # ← Robolectric's own download at test time fails on CI; it uses this copy instead
+        continue-on-error: true
+        run: |
+          # The runtime Robolectric 4.16.1 uses for SDK 36 (@Config(sdk = [36]) in the tests): update it with either.
+          # Robolectric takes it from the local Maven repository when it's already there.
+          v=16-robolectric-13921718-i7
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$v"
+          url="https://repo1.maven.org/maven2/org/robolectric/android-all-instrumented/$v/android-all-instrumented-$v"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/android-all-instrumented-$v.pom" "$url.pom"
+          curl -fsSL --retry 3 -o "$dir/jar.tmp" "$url.jar"
+          echo "$(curl -fsSL --retry 3 "$url.jar.sha512")  $dir/jar.tmp" | sha512sum -c -
+          mv "$dir/jar.tmp" "$dir/android-all-instrumented-$v.jar"
+
       - name: Run Unit Tests        # ← failure marks step orange but does not fail the workflow
         continue-on-error: true
-        run: ./gradlew testDebugUnitTest --no-configuration-cache
+        run: |
+          set -o pipefail
+          ./gradlew testDebugUnitTest --no-configuration-cache 2>&1 | tee unit-tests.log
+
+      - name: Report Unit Test Results   # ← each failing test (or test compile error) becomes an annotation on the run
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+          results = glob.glob('app/build/test-results/testDebugUnitTest/*.xml')
+          total = failed = 0
+          for path in results:
+              for case in ET.parse(path).getroot().iter('testcase'):
+                  total += 1
+                  problems = case.findall('failure') + case.findall('error')
+                  if problems:
+                      failed += 1
+                      message = ' '.join((problems[0].get('message') or '').split())[:300]
+                      # The innermost "Caused by" line of the stack trace says why, when the message doesn't.
+                      trace = [l.strip() for l in (problems[0].text or '').splitlines() if l.strip()]
+                      causes = [l for l in trace if l.startswith('Caused by:')]
+                      if causes:
+                          message += ' | ' + causes[-1][:300]
+                      elif not message and trace:
+                          message = trace[0][:300]
+                      print(f"::error title=Unit test failed::{case.get('classname')} > {case.get('name')}: {message}")
+          if not results and os.path.exists('unit-tests.log'):
+              for line in open('unit-tests.log', encoding='utf-8', errors='replace'):
+                  if line.startswith('e: '):
+                      print('::error title=Unit test compile error::' + line[3:].strip()[:400])
+          print(f"::notice title=Unit tests::{total} run, {failed} failed")
+          EOF
 
       - name: Upload Test Results
         uses: actions/upload-artifact@v6   # v6 → Node.js 24 native

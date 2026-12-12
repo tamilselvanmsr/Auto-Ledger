@@ -27,6 +27,14 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
     override suspend fun doWork(): Result {
         return try {
             val prefs = applicationContext.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
+            // Automatic backup is a Pro feature: once Pro has ended (a trial or pass that ran out while
+            // the app was closed, say), it's turned off instead of backing up.
+            if (!isProActive(applicationContext)) {
+                Log.i(TAG, "Auto-backup turned off: Pro is no longer active")
+                prefs.edit().putString("backup_frequency", "MANUAL").apply()
+                BackupScheduler.cancel(applicationContext)
+                return Result.success()
+            }
             val customPath = prefs.getString("custom_backup_path", "") ?: ""
 
             val db   = FinanceDatabase.getDatabase(applicationContext)
@@ -36,6 +44,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             val transactions = repo.getAllTransactionsOnce()
             val budgets     = repo.getAllBudgetsOnce()
             val customCats  = repo.getAllCustomCategoriesOnce()
+            val upcomingRows = repo.getAllRecurringTransactionsSync()
 
             // Skip if DB is empty — likely first launch before any data is loaded
             if (transactions.isEmpty() && accounts.isEmpty()) {
@@ -86,6 +95,9 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 put("budgets", budgetArray); put("customCategories", ccArray)
                 // Merchant → category rules
                 put("merchantRules", JSONArray(prefs.getString("merchant_category_rules", "[]") ?: "[]"))
+                // Upcoming items + their Completed history
+                put("upcoming", UpcomingSchedule.recurringToJson(upcomingRows))
+                put("upcomingHistory", JSONArray(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]") ?: "[]"))
             }
             val encrypted = SecurityUtils.encrypt(payload.toString(), BACKUP_KEY)
             val wrapper   = JSONObject().apply {
@@ -104,8 +116,9 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                     }
                 } ?: throw Exception("Could not create backup file in chosen folder.")
             } else {
+                moveBackupsFromOldDefaultFolder(applicationContext)
                 val folder = if (customPath.isNotEmpty()) java.io.File(customPath)
-                             else java.io.File(applicationContext.getExternalFilesDir(null), "Backups")
+                             else defaultBackupFolder(applicationContext)
                 folder.mkdirs()
                 java.io.File(folder, fileName).writeText(content, Charsets.UTF_8)
             }
@@ -113,14 +126,16 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             prefs.edit().putLong("last_backup_time", System.currentTimeMillis()).apply()
             pruneOldBackups(customPath)
             Log.i(TAG, "Auto-backup completed: $fileName")
-            addAppNotification("Auto-Backup Completed", "Backup saved: $fileName")
-            postSystemNotification(true, "Backup saved: $fileName")
+            // The titles already say completed or failed, so the messages are just the file name or the reason.
+            addAppNotification("Auto-Backup Completed", fileName)
+            postSystemNotification(true, fileName)
             Result.success()
 
         } catch (e: Exception) {
             Log.e(TAG, "Auto-backup failed: ${e.message}", e)
-            addAppNotification("Auto-Backup Failed", "Backup failed: ${e.message ?: "Unknown error"}")
-            postSystemNotification(false, "Backup failed: ${e.message ?: "Unknown error"}")
+            val reason = e.message ?: "Unknown error"
+            addAppNotification("Auto-Backup Failed", reason)
+            postSystemNotification(false, reason)
             Result.failure()
         }
     }
@@ -141,7 +156,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                     .forEach { it.delete() }
             } else {
                 val folder = if (customPath.isNotEmpty()) java.io.File(customPath)
-                             else java.io.File(applicationContext.getExternalFilesDir(null), "Backups")
+                             else defaultBackupFolder(applicationContext)
                 if (!folder.exists()) return
                 folder.listFiles { f -> f.extension == "json" || f.extension == "csv" }
                     ?.sortedByDescending { it.lastModified() }
@@ -254,4 +269,26 @@ object BackupScheduler {
     }
 
     fun cancel(context: Context) = WorkManager.getInstance(context).cancelUniqueWork(BackupWorker.WORK_NAME)
+}
+
+/** The default backup folder, used while no other folder has been chosen: "backup" in the app's own storage. */
+fun defaultBackupFolder(context: Context): java.io.File = java.io.File(context.getExternalFilesDir(null), "backup")
+
+/**
+ * The default backup folder used to be called "Backups": moves the backups still there into
+ * [defaultBackupFolder], so they keep showing in the restore list and count toward the five kept.
+ * It works on files, so it's for a background thread; once the old folder is gone it does nothing.
+ */
+fun moveBackupsFromOldDefaultFolder(context: Context) {
+    try {
+        val oldFolder = java.io.File(context.getExternalFilesDir(null), "Backups")
+        if (!oldFolder.isDirectory) return
+        val folder = defaultBackupFolder(context)
+        if (!folder.exists() && oldFolder.renameTo(folder)) return
+        folder.mkdirs()
+        oldFolder.listFiles()?.forEach { it.renameTo(java.io.File(folder, it.name)) }
+        oldFolder.delete()
+    } catch (e: Exception) {
+        Log.e("BackupWorker", "Moving backups out of the old Backups folder failed: ${e.message}", e)
+    }
 }

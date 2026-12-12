@@ -15,8 +15,11 @@ import androidx.lifecycle.viewModelScope
 import com.example.computeWalletBalances
 import com.example.data.*
 import com.example.utils.ExcelExporter
+import com.example.utils.DemoData
 import com.example.utils.PdfExporter
 import com.example.utils.SecurityUtils
+import com.example.utils.defaultBackupFolder
+import com.example.utils.moveBackupsFromOldDefaultFolder
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isSmsTrackingBlocked
 import com.example.utils.smsBankMatchesAccount
@@ -26,6 +29,13 @@ import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
 import com.example.utils.SmsParser
 import com.example.utils.isDuplicateImportedTransaction
+import com.example.utils.MerchantCategoryRule
+import com.example.utils.parseMerchantCategoryRules
+import com.example.utils.merchantCategoryRulesToJson
+import com.example.utils.UpcomingDoneEntry
+import com.example.utils.UpcomingReminderScheduler
+import com.example.utils.UpcomingReminders
+import com.example.utils.UpcomingSchedule
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -139,6 +149,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     /** Upbeat ascending bell chime used for "scan inbox complete" and transaction saves. */
     private fun playScanCompleteSound() = playChime(com.example.R.raw.tx_success)
+
+    /** "Ding-dong, ding-dong" attention chime played when the overdue Upcoming window comes up. */
+    fun playOverdueReminderSound() = playChime(com.example.R.raw.upcoming_reminder)
     private val db = FinanceDatabase.getDatabase(application)
     private val repository = FinanceRepository(db.financeDao())
     private val createdAccountsCache = mutableMapOf<String, String>()
@@ -175,7 +188,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // Configurable options backed by persistent SharedPreferences
     private val prefs = application.getSharedPreferences("finance_settings", android.content.Context.MODE_PRIVATE)
 
-    private val _carryOverPreviousAmount = MutableStateFlow(prefs.getBoolean("carry_over_previous_amount", false))
+    private val _carryOverPreviousAmount = MutableStateFlow(prefs.getBoolean("carry_over_previous_amount", true))
     val carryOverPreviousAmount: StateFlow<Boolean> = _carryOverPreviousAmount.asStateFlow()
 
     private val _showTotal = MutableStateFlow(prefs.getBoolean("show_total", true))
@@ -224,7 +237,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ── Account amount decimal places (Accounts tab + visibility list) — 0/1/2 ────
-    private val _accountAmountDecimals = MutableStateFlow(prefs.getInt("account_amount_decimals", 2))
+    private val _accountAmountDecimals = MutableStateFlow(prefs.getInt("account_amount_decimals", 0))
     val accountAmountDecimals: StateFlow<Int> = _accountAmountDecimals.asStateFlow()
     fun setAccountAmountDecimals(v: Int) {
         _accountAmountDecimals.value = v
@@ -233,7 +246,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // ── Number grouping style — Indian (1,00,000) vs. Global (100,000) ────────────
     // Defaults to Global (false) to match the app's existing unchanged display behavior.
-    private val _useIndianNumberFormat = MutableStateFlow(prefs.getBoolean("use_indian_number_format", false))
+    private val _useIndianNumberFormat = MutableStateFlow(prefs.getBoolean("use_indian_number_format", true))
     val useIndianNumberFormat: StateFlow<Boolean> = _useIndianNumberFormat.asStateFlow()
     fun setUseIndianNumberFormat(v: Boolean) {
         _useIndianNumberFormat.value = v
@@ -241,8 +254,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ── Credit Cards section view mode — true = "Available", false = "Outstanding" ──
-    // Persisted so the choice survives navigating away/back and app restarts.
-    private val _ccAvailableViewMode = MutableStateFlow(prefs.getBoolean("cc_available_view_mode", true))
+    // Persisted so the choice survives navigating away/back and app restarts; Outstanding by default.
+    private val _ccAvailableViewMode = MutableStateFlow(prefs.getBoolean("cc_available_view_mode", false))
     val ccAvailableViewMode: StateFlow<Boolean> = _ccAvailableViewMode.asStateFlow()
     fun setCcAvailableViewMode(v: Boolean) {
         _ccAvailableViewMode.value = v
@@ -281,6 +294,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     sealed class PendingDeepLink {
         object Backup : PendingDeepLink()
         data class Budget(val categoryKey: String?) : PendingDeepLink()
+        object Upcoming : PendingDeepLink()
     }
     private val _pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
     val pendingDeepLink: StateFlow<PendingDeepLink?> = _pendingDeepLink.asStateFlow()
@@ -290,6 +304,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _pendingDeepLink.value = when (target) {
             "backup" -> PendingDeepLink.Backup
             "budget" -> PendingDeepLink.Budget(categoryKey)
+            "upcoming" -> PendingDeepLink.Upcoming
             else -> null
         }
     }
@@ -317,6 +332,54 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val _budgetCategoryTab = MutableStateFlow("EXPENSE")
     val budgetCategoryTab: StateFlow<String> = _budgetCategoryTab.asStateFlow()
     fun setBudgetCategoryTab(tab: String) { _budgetCategoryTab.value = tab }
+
+    // ── First-run guided tour ──────────────────────────────────────────────────
+    // A fresh install's tour runs once (see MainActivity's TourStep): it's marked pending when the
+    // first-run consent is agreed, starts after the SMS permission request, and stays pending until
+    // it's finished or skipped, so an interrupted tour starts again on the next app open.
+    private val _tourStep = MutableStateFlow<Int?>(null)
+    /** Index of the tour step being shown (MainActivity's TourStep entries), or null. */
+    val tourStep: StateFlow<Int?> = _tourStep.asStateFlow()
+    private val _tourSettledPage = MutableStateFlow<Int?>(null)
+    /** The pager page that's settled on screen (null while it's moving); a tip shows only on its own page. */
+    val tourSettledPage: StateFlow<Int?> = _tourSettledPage.asStateFlow()
+    fun setTourSettledPage(page: Int?) { _tourSettledPage.value = page }
+
+    fun markTourPending() { prefs.edit().putBoolean("tour_pending", true).apply() }
+    fun startTourIfPending() {
+        if (prefs.getBoolean("tour_pending", false) && _tourStep.value == null) _tourStep.value = 0
+    }
+    /** Moves the tour on by [steps] (more than one to skip steps that have nothing to show), ending it after the last. */
+    fun advanceTour(stepCount: Int, steps: Int = 1) {
+        val next = (_tourStep.value ?: return) + steps
+        if (next >= stepCount) endTour() else _tourStep.value = next
+    }
+    fun endTour() {
+        _tourStep.value = null
+        prefs.edit().putBoolean("tour_pending", false).apply()
+    }
+
+    /** "Take the tour" from the app menu: runs it again from the start. */
+    fun restartTour() {
+        markTourPending()
+        _tourStep.value = 0
+    }
+
+    /** Whether the tour can mention the sample data, which is gone after the first SMS import. */
+    fun isSampleDataActive(): Boolean = DemoData.isActive(getApplication())
+
+    /** Whether the first-day Pro unlock is what's running now (a trial ending within a day). */
+    fun isFirstDayProRunning(): Boolean {
+        val left = _proExpiresAt.value - System.currentTimeMillis()
+        return prefs.getBoolean("first_day_pro_granted", false) && _isPaidFeaturesEnabled.value && left in 1..86_400_000L
+    }
+
+    /** Pro is free for the first day after install, counted from agreeing to the first-run consent. */
+    fun grantFirstDayPro() {
+        if (prefs.getBoolean("first_day_pro_granted", false)) return
+        prefs.edit().putBoolean("first_day_pro_granted", true).apply()
+        if (!_isPaidFeaturesEnabled.value) activateProWithExpiry(1)
+    }
 
     // Budgeted-only toggle: persisted to SharedPreferences (survives app restart)
     private val _budgetShowBudgetedOnly = MutableStateFlow(prefs.getBoolean("budget_show_budgeted_only", false))
@@ -349,6 +412,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putInt("sms_scan_months_back", months).apply()
     }
 
+    // How SMS Scan's active Merchant → Category rules are listed: CATEGORY (grouped), MERCHANT (A–Z) or NEWEST.
+    private val _merchantRulesSort = MutableStateFlow(prefs.getString("merchant_rules_sort", "CATEGORY") ?: "CATEGORY")
+    val merchantRulesSort: StateFlow<String> = _merchantRulesSort.asStateFlow()
+    fun setMerchantRulesSort(sort: String) {
+        _merchantRulesSort.value = sort
+        prefs.edit().putString("merchant_rules_sort", sort).apply()
+    }
+
     // ── Last-used account & category (AddTransaction defaults) ────────────────
     fun getLastUsedAccount(): String = prefs.getString("last_used_account", "") ?: ""
     fun saveLastUsedAccount(name: String) { prefs.edit().putString("last_used_account", name).apply() }
@@ -362,24 +433,59 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val _proExpiresAt = MutableStateFlow(prefs.getLong("pro_expires_at", 0L))
     val proExpiresAt: StateFlow<Long> = _proExpiresAt.asStateFlow()
 
+    // Which Pro is on (null while it's off). Installs from before the plan was saved count an end
+    // date as the trial and none as the lifetime licence.
+    private val _proPlan = MutableStateFlow(
+        prefs.getString("pro_plan", null).let { saved ->
+            when {
+                saved != null -> ProPlan.entries.firstOrNull { it.name == saved }
+                !_isPaidFeaturesEnabled.value -> null
+                _proExpiresAt.value > 0L -> ProPlan.TRIAL
+                else -> ProPlan.LIFETIME
+            }
+        }
+    )
+    val proPlan: StateFlow<ProPlan?> = _proPlan.asStateFlow()
+
     fun setPaidFeaturesEnabled(v: Boolean) {
         _isPaidFeaturesEnabled.value = v
-        prefs.edit().putBoolean("paid_features_enabled", v).apply()
-        if (!v) {  // clear any trial expiry when deactivating
-            prefs.edit().putLong("pro_expires_at", 0L).apply()
-            _proExpiresAt.value = 0L
-        }
+        // Turning Pro on is the lifetime licence (its UPI payment or a lifetime code), which never ends,
+        // so the end date of a trial or pass that was running mustn't carry over and switch it off later;
+        // turning it off clears the end date too.
+        val plan = if (v) ProPlan.LIFETIME else null
+        prefs.edit()
+            .putBoolean("paid_features_enabled", v)
+            .putLong("pro_expires_at", 0L)
+            .putString("pro_plan", plan?.name ?: "")
+            .apply()
+        _proExpiresAt.value = 0L
+        _proPlan.value = plan
+        // Automatic backup is a Pro feature, so it goes off with Pro.
+        if (!v && _backupFrequency.value != "MANUAL") setBackupFrequency("MANUAL")
     }
 
-    /** Activates Pro for [durationDays] days. Auto-revokes when the trial expires. */
-    fun activateProWithExpiry(durationDays: Int) {
-        val expiresAt = System.currentTimeMillis() + durationDays * 24L * 60L * 60L * 1000L
+    /**
+     * Turns Pro on for [durationDays] days as [plan] (the free trial unless said otherwise); it's
+     * switched off again when they're up. Time left on a trial or pass that's still running is kept,
+     * with the new days added after it, and so is the better of the two plans. Does nothing (and
+     * returns false) while the lifetime licence is on.
+     */
+    fun activateProWithExpiry(durationDays: Int, plan: ProPlan = ProPlan.TRIAL): Boolean {
+        val running = _proPlan.value.takeIf { _isPaidFeaturesEnabled.value }
+        if (running == ProPlan.LIFETIME) return false
+        val now = System.currentTimeMillis()
+        val startsAt = if (running != null) maxOf(now, _proExpiresAt.value) else now
+        val expiresAt = startsAt + durationDays * 24L * 60L * 60L * 1000L
+        val newPlan = if (running != null && running.ordinal > plan.ordinal) running else plan
         _isPaidFeaturesEnabled.value = true
         _proExpiresAt.value = expiresAt
+        _proPlan.value = newPlan
         prefs.edit()
             .putBoolean("paid_features_enabled", true)
             .putLong("pro_expires_at", expiresAt)
+            .putString("pro_plan", newPlan.name)
             .apply()
+        return true
     }
 
     /** Returns true if this activation code has already been used on this device. */
@@ -395,15 +501,24 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putStringSet("used_activation_codes", used).apply()
     }
 
-    /** Called on init and periodically: revokes Pro if the trial period has elapsed. */
+    /** Called on init and periodically: switches Pro off once a trial or paid pass has run out. */
     fun checkAndRevokeExpiredPro() {
         val expiresAt = prefs.getLong("pro_expires_at", 0L)
         if (expiresAt > 0L && System.currentTimeMillis() > expiresAt) {
+            val ended = _proPlan.value
+            val backupNote = if (_backupFrequency.value != "MANUAL") " Automatic backup has been turned off." else ""
             setPaidFeaturesEnabled(false)
-            addNotification(
-                "Pro Trial Expired",
-                "Your AutoLedger Pro trial has expired. Open the upgrade screen to reactivate."
-            )
+            if (ended != null && ended.isPurchased) {
+                addNotification(
+                    "${ended.label} Ended",
+                    "Your AutoLedger Pro ${ended.label} has ended. Open the Pro page to renew it or get the Lifetime License.$backupNote"
+                )
+            } else {
+                addNotification(
+                    "Pro Trial Expired",
+                    "Your AutoLedger Pro trial has expired. Open the upgrade screen to reactivate.$backupNote"
+                )
+            }
         }
     }
 
@@ -516,38 +631,32 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ── Merchant → Category Rules ──────────────────────────────────────────────
-    private fun loadMerchantCategoryRules(): List<Pair<String, String>> {
-        val json = prefs.getString("merchant_category_rules", "[]") ?: "[]"
-        return try {
-            val arr = org.json.JSONArray(json)
-            (0 until arr.length()).map { i ->
-                val obj = arr.getJSONObject(i)
-                obj.getString("pattern") to obj.getString("category")
-            }
-        } catch (e: Exception) { emptyList() }
-    }
+    private fun loadMerchantCategoryRules(): List<MerchantCategoryRule> =
+        parseMerchantCategoryRules(prefs.getString("merchant_category_rules", "[]"))
 
-    private fun saveMerchantCategoryRules(rules: List<Pair<String, String>>) {
-        val arr = org.json.JSONArray()
-        rules.forEach { (p, c) -> arr.put(org.json.JSONObject().put("pattern", p).put("category", c)) }
-        prefs.edit().putString("merchant_category_rules", arr.toString()).apply()
+    private fun saveMerchantCategoryRules(rules: List<MerchantCategoryRule>) {
+        prefs.edit().putString("merchant_category_rules", merchantCategoryRulesToJson(rules)).apply()
     }
 
     private val _merchantCategoryRules = MutableStateFlow(loadMerchantCategoryRules())
-    val merchantCategoryRules: StateFlow<List<Pair<String, String>>> = _merchantCategoryRules.asStateFlow()
+    val merchantCategoryRules: StateFlow<List<MerchantCategoryRule>> = _merchantCategoryRules.asStateFlow()
 
-    fun addMerchantCategoryRule(pattern: String, category: String) {
+    /** Adds a rule; a pattern can have one expense rule and one income rule at the same time, so
+     *  re-adding replaces only the existing rule of the same [type]. */
+    fun addMerchantCategoryRule(pattern: String, category: String, type: String = "EXPENSE") {
         val trimmedPattern = pattern.trim()
         val trimmedCategory = category.trim()
-        val existing = _merchantCategoryRules.value.firstOrNull { it.first.equals(trimmedPattern, ignoreCase = true) }
+        val ruleType = if (type.equals("INCOME", ignoreCase = true)) "INCOME" else "EXPENSE"
+        fun sameSlot(r: MerchantCategoryRule) = r.pattern.equals(trimmedPattern, ignoreCase = true) && r.type == ruleType
+        val existing = _merchantCategoryRules.value.firstOrNull { sameSlot(it) }
         val updated = _merchantCategoryRules.value.toMutableList()
-        updated.removeAll { it.first.equals(trimmedPattern, ignoreCase = true) }
-        updated.add(0, trimmedPattern to trimmedCategory)
+        updated.removeAll { sameSlot(it) }
+        updated.add(0, MerchantCategoryRule(trimmedPattern, trimmedCategory, ruleType))
         _merchantCategoryRules.value = updated
         saveMerchantCategoryRules(updated)
 
         viewModelScope.launch {
-            if (existing != null && existing.second.equals(trimmedCategory, ignoreCase = true)) {
+            if (existing != null && existing.category.equals(trimmedCategory, ignoreCase = true)) {
                 _toastMessage.emit("Rule already exists: '$trimmedPattern' → $trimmedCategory")
                 addNotification("Duplicate Rule", "'$trimmedPattern' → $trimmedCategory already exists.")
             } else {
@@ -557,38 +666,31 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun removeMerchantCategoryRule(pattern: String) {
-        val updated = _merchantCategoryRules.value.filter { !it.first.equals(pattern.trim(), ignoreCase = true) }
+    fun removeMerchantCategoryRule(pattern: String, type: String) {
+        val updated = _merchantCategoryRules.value.filter { !(it.pattern.equals(pattern.trim(), ignoreCase = true) && it.type == type) }
         _merchantCategoryRules.value = updated
         saveMerchantCategoryRules(updated)
     }
 
-    /** Wildcard matching: `zerodha*` = startsWith, `*paytm*` = contains, `*nova` = endsWith, else = contains */
-    private fun matchesMerchantPattern(title: String, pattern: String): Boolean {
-        val lower = title.lowercase().trim()
-        val p = pattern.lowercase().trim()
-        return when {
-            p.startsWith("*") && p.endsWith("*") && p.length > 2 -> lower.contains(p.substring(1, p.length - 1))
-            p.startsWith("*") -> lower.endsWith(p.substring(1))
-            p.endsWith("*") -> lower.startsWith(p.dropLast(1))
-            else -> lower.contains(p)
-        }
-    }
+    /** Returns the overriding category name if any rule matches, else null — see the shared
+     *  [com.example.utils.applyMerchantRulesToCategory] for how [txType] picks income/expense rules. */
+    fun applyMerchantRulesToCategory(title: String, txType: String): String? =
+        com.example.utils.applyMerchantRulesToCategory(title, txType, _merchantCategoryRules.value)
 
-    /** Returns overriding category name if any rule matches, else null. */
-    fun applyMerchantRulesToCategory(title: String): String? {
-        for ((pattern, category) in _merchantCategoryRules.value) {
-            if (matchesMerchantPattern(title, pattern)) return category
-        }
-        return null
-    }
-
-    fun reapplyMerchantRulesToExisting() {
+    /** Re-categorizes existing records with the current merchant rules: those from the last
+     *  [monthsBack] months, or all of them when it's null. */
+    fun reapplyMerchantRulesToExisting(monthsBack: Int?) {
         viewModelScope.launch {
+            val since = monthsBack?.let { Calendar.getInstance().apply { add(Calendar.MONTH, -it) }.timeInMillis } ?: Long.MIN_VALUE
+            val period = when (monthsBack) {
+                null -> ""
+                1 -> " from the last month"
+                else -> " from the last $monthsBack months"
+            }
             var updatedCount = 0
             val changeDetails = mutableListOf<String>()
-            allTransactions.value.forEach { tx ->
-                val override = applyMerchantRulesToCategory(tx.title)
+            allTransactions.value.filter { it.timestamp >= since }.forEach { tx ->
+                val override = applyMerchantRulesToCategory(tx.title, tx.type)
                 if (override != null && !override.equals(tx.category, ignoreCase = true)) {
                     repository.updateTransaction(tx.copy(category = override))
                     updatedCount++
@@ -596,13 +698,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
             if (updatedCount > 0) {
-                _toastMessage.emit("Re-categorized $updatedCount existing record(s) using merchant rules.")
+                val records = if (updatedCount == 1) "1 record" else "$updatedCount records"
+                _toastMessage.emit("Re-categorized $records$period using merchant rules.")
                 val detail = changeDetails.take(15).joinToString("\n") +
                     if (changeDetails.size > 15) "\n…and ${changeDetails.size - 15} more" else ""
-                addNotification("Rules Applied", "Re-categorized $updatedCount record(s):\n$detail")
+                addNotification("Rules Applied", "Re-categorized $records$period:\n$detail")
             } else {
-                _toastMessage.emit("No existing records needed re-categorization.")
-                addNotification("Rules Applied", "No records updated — all already match current merchant rules.")
+                _toastMessage.emit("No records$period needed re-categorization.")
+                addNotification("Rules Applied", "No records$period updated. They already match the current merchant rules.")
             }
         }
     }
@@ -636,13 +739,20 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         val current = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date())
         _selectedMonthYear.value = current
         createBudgetAlertChannel()
-        checkAndRevokeExpiredPro()   // revoke on startup if trial elapsed
         checkAndLogRecurringTransactions()
         seedDefaultAccountsIfNeeded()
+        // Created up front (like the other channels) so "Upcoming Reminders" is listed in the
+        // app's notification settings before the first reminder is ever posted.
+        UpcomingReminders.ensureChannel(application)
+        viewModelScope.launch(Dispatchers.IO) {
+            UpcomingReminderScheduler.ensureScheduled(application)   // daily 9 AM Upcoming reminders
+        }
     }
 
     private fun seedDefaultAccountsIfNeeded() {
         viewModelScope.launch(Dispatchers.IO) {
+            // A fresh install starts with sample accounts, budgets and records (see DemoData).
+            if (DemoData.seedIfFreshInstall(getApplication(), db.financeDao())) return@launch
             if (repository.allAccounts.first().isEmpty()) {
                 listOf(
                     Account(name = "Cash Wallet",    type = "CASH",        balance = 0.0),
@@ -937,6 +1047,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             repository.insertCustomCategory(cat)
             if (isActualRename) {
                 repository.updateCategoryReferences(oldName, resolvedName)
+                renameCategoryInSettings(oldName, resolvedName)
                 _toastMessage.emit("Category renamed to '$resolvedName' and updated.")
                 addNotification("Category Updated", "Category renamed: '$oldName' → '$resolvedName'. Color: $colorHex")
             } else {
@@ -976,6 +1087,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 
                 // 3. Update all existing transaction category references
                 repository.updateCategoryReferences(oldName, trimmedNew)
+                renameCategoryInSettings(oldName, trimmedNew)
                 _toastMessage.emit("Category renamed to '$trimmedNew' and updated.")
                 addNotification("Category Updated", "Category renamed: '$oldName' → '$trimmedNew'. Color: $colorHex")
             } else {
@@ -986,6 +1098,26 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 _toastMessage.emit("Category '$standardDisplayName' icon/color updated.")
                 addNotification("Category Updated", "Category '$standardDisplayName' color/icon updated. Color: $colorHex")
             }
+        }
+    }
+
+    /** Re-points the category keys kept outside the database (Merchant → Category rules,
+     *  Upcoming's Completed history and the last-used categories) after a rename. Records, budgets
+     *  and Upcoming items themselves are updated by [FinanceRepository.updateCategoryReferences]. */
+    private fun renameCategoryInSettings(oldName: String, newName: String) {
+        val renamed = { key: String -> if (key.equals(oldName, ignoreCase = true)) newName else key }
+        val rules = _merchantCategoryRules.value
+        if (rules.any { it.category.equals(oldName, ignoreCase = true) }) {
+            val updated = rules.map { it.copy(category = renamed(it.category)) }
+            _merchantCategoryRules.value = updated
+            saveMerchantCategoryRules(updated)
+        }
+        val history = _upcomingDoneHistory.value
+        if (history.any { it.category.equals(oldName, ignoreCase = true) }) {
+            saveUpcomingHistory(history.map { it.copy(category = renamed(it.category)) })
+        }
+        listOf("EXPENSE", "INCOME").forEach { type ->
+            if (getLastUsedCategory(type).equals(oldName, ignoreCase = true)) saveLastUsedCategory(type, newName)
         }
     }
 
@@ -1086,7 +1218,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val recordCount = if (acc != null) allTransactions.value.count { it.note?.contains("[Acc: ${acc.name}]") == true } else 0
             repository.deleteAccount(accountId)
             val recordsText = if (recordCount == 1) "1 record" else "$recordCount records"
-            _toastMessage.emit("Account deleted — $recordsText also removed.")
+            _toastMessage.emit("Account deleted, $recordsText also removed.")
             addNotification("Account Deleted", "Account '$accName' deleted along with $recordsText.")
         }
     }
@@ -1249,6 +1381,190 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // ── Upcoming (planned) income & expenses ───────────────────────────────────
+    // Kept as recurring_transactions rows with autoLog = false (see UpcomingSchedule), which
+    // checkAndLogRecurringTransactions skips — so they never become transactions and never touch
+    // balances, Records, Analytics or Budgets. Marking one done only advances its schedule and
+    // logs a Completed entry; it deliberately creates no transaction, because the SMS import
+    // already records the real payment.
+    private val _upcomingDoneHistory = MutableStateFlow(
+        UpcomingSchedule.parseHistory(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]"))
+    )
+    val upcomingDoneHistory: StateFlow<List<UpcomingDoneEntry>> = _upcomingDoneHistory.asStateFlow()
+
+    private fun saveUpcomingHistory(entries: List<UpcomingDoneEntry>) {
+        val capped = entries.sortedByDescending { it.doneAt }.take(UpcomingSchedule.HISTORY_LIMIT)
+        _upcomingDoneHistory.value = capped
+        prefs.edit().putString(UpcomingSchedule.HISTORY_PREF_KEY, UpcomingSchedule.historyToJson(capped)).apply()
+    }
+
+    // Settings that can also change outside this ViewModel: clearing the sample data (on the first SMS
+    // import, possibly in SmsReceiver) drops the sample items' Completed entries, and BackupWorker turns
+    // automatic backup off once Pro has ended.
+    private val storedSettingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { stored, key ->
+        when (key) {
+            UpcomingSchedule.HISTORY_PREF_KEY -> _upcomingDoneHistory.value = UpcomingSchedule.parseHistory(stored.getString(key, "[]"))
+            "backup_frequency" -> _backupFrequency.value = stored.getString(key, "MANUAL") ?: "MANUAL"
+        }
+    }
+
+    override fun onCleared() {
+        prefs.unregisterOnSharedPreferenceChangeListener(storedSettingsListener)
+        super.onCleared()
+    }
+
+    // Its own init block, placed after everything the repair uses, so the background job can't
+    // run before those properties are set.
+    init {
+        prefs.registerOnSharedPreferenceChangeListener(storedSettingsListener)
+        viewModelScope.launch(Dispatchers.IO) { repairRenamedCategoryReferencesOnce() }
+    }
+
+    /**
+     * One-time repair for categories renamed before renames reached Merchant → Category rules and
+     * Upcoming: references to a name that no longer exists move to the name it was renamed to, as
+     * recorded by the "Category renamed" entries in the in-app notification history.
+     */
+    private suspend fun repairRenamedCategoryReferencesOnce() {
+        if (prefs.getBoolean("category_rename_repair_done", false)) return
+        prefs.edit().putBoolean("category_rename_repair_done", true).apply()
+        val renamePattern = Regex("^Category renamed: '(.+)' → '(.+)'\\. Color: ")
+        val messages = try {
+            val stored = org.json.JSONArray(prefs.getString("app_notifications_json", null) ?: "[]")
+            (0 until stored.length()).map { stored.optJSONObject(it)?.optString("message").orEmpty() }
+        } catch (_: Exception) {
+            emptyList()
+        }
+        // Stored newest first; replayed oldest first so a chain (A → B, then B → C) ends at C.
+        val renames = messages.reversed().mapNotNull { message ->
+            renamePattern.find(message)?.destructured?.let { (from, to) -> from to to }
+        }
+        if (renames.isEmpty()) return
+        val latestName = LinkedHashMap<String, String>()
+        renames.forEach { (from, to) ->
+            latestName.keys.toList().forEach { key -> if (latestName[key].equals(from, ignoreCase = true)) latestName[key] = to }
+            latestName[from] = to
+        }
+        val existing = CategoryResolver.getAll(repository.getAllCustomCategoriesOnce()).mapTo(mutableSetOf()) { it.name.lowercase() }
+        latestName.forEach { (from, to) ->
+            if (from.lowercase() in existing || to.lowercase() !in existing) return@forEach
+            repository.updateCategoryReferences(from, to)
+            renameCategoryInSettings(from, to)
+        }
+    }
+
+    /** Adds ([existing] == null) or updates an upcoming item. [dueDate] is the NEXT due date, so
+     *  the schedule (re)starts from it; already-completed entries stay in the Completed history. */
+    fun saveUpcomingItem(
+        existing: RecurringTransaction?,
+        title: String,
+        amount: Double,
+        category: String,
+        type: String,
+        frequency: String,
+        dueDate: Long,
+        note: String?
+    ) {
+        viewModelScope.launch {
+            if (title.isBlank() || amount <= 0.0) return@launch
+            val freq = if (frequency in UpcomingSchedule.FREQUENCIES) frequency else UpcomingSchedule.ONCE
+            val start = UpcomingSchedule.startOfDay(dueDate)
+            val item = RecurringTransaction(
+                id = existing?.id ?: 0,
+                title = title.trim(),
+                amount = amount,
+                category = category,
+                type = if (type == "INCOME") "INCOME" else "EXPENSE",
+                frequency = freq,
+                startDate = start,
+                endDate = if (freq == UpcomingSchedule.ONCE) start else Long.MAX_VALUE,
+                lastExecutedDate = 0L,
+                autoLog = false,
+                note = note?.trim()?.ifBlank { null }
+            )
+            if (existing == null) repository.insertRecurringTransaction(item) else repository.updateRecurringTransaction(item)
+            // An edit can move the due date, so drop any reminder already showing for it.
+            if (existing != null) UpcomingReminders.cancel(getApplication(), existing.id)
+            _toastMessage.emit(if (existing == null) "Added to Upcoming: ${item.title}" else "Updated: ${item.title}")
+        }
+    }
+
+    fun markUpcomingDone(item: RecurringTransaction) {
+        viewModelScope.launch {
+            val due = UpcomingSchedule.nextDue(item) ?: return@launch
+            repository.updateRecurringTransaction(item.copy(lastExecutedDate = due))
+            UpcomingReminders.cancel(getApplication(), item.id)
+            val history = _upcomingDoneHistory.value
+            var entryId = System.currentTimeMillis()
+            while (history.any { it.id == entryId }) entryId++
+            val entry = UpcomingDoneEntry(
+                id = entryId, itemId = item.id, title = item.title, amount = item.amount, type = item.type,
+                category = item.category, frequency = item.frequency, dueDate = due, doneAt = System.currentTimeMillis()
+            )
+            saveUpcomingHistory(listOf(entry) + history)
+            playScanCompleteSound()
+            _toastMessage.emit(if (item.type == "INCOME") "Marked as received: ${item.title}" else "Marked as paid: ${item.title}")
+        }
+    }
+
+    /** Rolls the item back one occurrence (so it's due again) and drops the Completed entry. */
+    fun undoUpcomingDone(entry: UpcomingDoneEntry) {
+        viewModelScope.launch {
+            val item = UpcomingSchedule.undoableItem(entry, repository.getAllRecurringTransactionsSync())
+            if (item != null) {
+                repository.updateRecurringTransaction(item.copy(lastExecutedDate = UpcomingSchedule.previousDue(item, entry.dueDate)))
+            }
+            saveUpcomingHistory(_upcomingDoneHistory.value.filter { it.id != entry.id })
+            _toastMessage.emit(if (item != null) "Moved back to Upcoming: ${entry.title}" else "Removed from Completed: ${entry.title}")
+        }
+    }
+
+    fun removeUpcomingDoneEntry(entry: UpcomingDoneEntry) {
+        saveUpcomingHistory(_upcomingDoneHistory.value.filter { it.id != entry.id })
+        playDeleteSound()
+    }
+
+    fun deleteUpcomingItem(item: RecurringTransaction) {
+        viewModelScope.launch {
+            repository.deleteRecurringTransaction(item.id)
+            UpcomingReminders.cancel(getApplication(), item.id)
+            playDeleteSound()
+            _toastMessage.emit("Removed from Upcoming: ${item.title}")
+        }
+    }
+
+    // In-app reminder for overdue Upcoming items, shown each time the app is opened fresh (see
+    // MainActivity.onCreate); coming back to it from the background, e.g. after switching apps,
+    // doesn't show it again.
+    private val _overduePrompt = MutableStateFlow<List<RecurringTransaction>>(emptyList())
+    val overduePrompt: StateFlow<List<RecurringTransaction>> = _overduePrompt.asStateFlow()
+
+    /** Set once the current overdue window has come up (after its 2 second delay and chime), so
+     *  returning to the app while it's still open, e.g. through the lock screen, doesn't delay or
+     *  chime it again. */
+    var overduePromptAnnounced = false
+
+    fun showOverduePromptOnLaunch() {
+        viewModelScope.launch {
+            val todayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
+            val overdue = repository.getAllRecurringTransactionsSync()
+                .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.takeIf { !item.autoLog && it < todayStart }?.let { item to it } }
+                .sortedBy { it.second }
+                .map { it.first }
+            if (overdue.isNotEmpty()) {
+                overduePromptAnnounced = false
+                _overduePrompt.value = overdue
+            }
+        }
+    }
+
+    fun dismissOverduePrompt() {
+        _overduePrompt.value = emptyList()
+    }
+
+    // The Accounts tab's "set a credit limit" nudge is shown at most once per app launch.
+    var creditLimitPromptShown = false
+
 
     // Expose all transactions
     val allTransactions: StateFlow<List<TransactionEntry>> = repository.allTransactions
@@ -1409,6 +1725,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         com.example.utils.BackupScheduler.schedule(getApplication(), freq)
     }
 
+    // Its own init block, after the notification list and the backup settings it uses: switches Pro off
+    // on startup if a trial or pass ran out while the app was closed.
+    init {
+        checkAndRevokeExpiredPro()
+    }
+
     /**
      * Checks whether an automatic backup is due (based on the saved frequency and last backup time)
      * and silently runs one if so. Call this when the app comes to foreground.
@@ -1448,12 +1770,13 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         return if (customPath.isNotEmpty()) {
             java.io.File(customPath)
         } else {
-            java.io.File(getApplication<Application>().getExternalFilesDir(null), "Backups")
+            defaultBackupFolder(getApplication())
         }
     }
 
     fun refreshAvailableBackups() {
         viewModelScope.launch(Dispatchers.IO) {
+            moveBackupsFromOldDefaultFolder(getApplication())
             val customPath = _customBackupPath.value
             val items = mutableListOf<BackupItem>()
             val isCloudPath = customPath.contains("com.google.android.apps.docs") ||
@@ -1550,6 +1873,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         put("colorHex", cc.colorHex)
                     })
                 }
+                val upcomingRows = repository.getAllRecurringTransactionsSync()
                 val payload = JSONObject().apply {
                     put("accounts", accArray)
                     put("transactions", txArray)
@@ -1557,6 +1881,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     put("customCategories", ccArray)
                     // Merchant → category rules (stored in SharedPreferences)
                     put("merchantRules", JSONArray(prefs.getString("merchant_category_rules", "[]") ?: "[]"))
+                    // Upcoming items + their Completed history (never part of balances, but user data)
+                    put("upcoming", UpcomingSchedule.recurringToJson(upcomingRows))
+                    put("upcomingHistory", JSONArray(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]") ?: "[]"))
                 }
                 val encrypted = SecurityUtils.encrypt(payload.toString(), BACKUP_KEY)
                 val wrapper = JSONObject().apply {
@@ -1584,19 +1911,21 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         customPath.contains("dropbox") -> "Dropbox"
                         else -> null
                     }
+                    // The system notification's title says "Backup Completed", so its text is just the
+                    // file name; the bell entry ("<mode> Backup") keeps the details.
                     if (dest != null) {
                         addNotification("$mode Backup", "Saved: $fileName\nCloud: $dest")
-                        postBackupNotification(true, "Saved: $fileName ($dest)")
                     } else {
                         addNotification("$mode Backup", "Saved: $fileName\nFolder: $folderName")
-                        postBackupNotification(true, "Saved: $fileName ($folderName)")
                     }
+                    postBackupNotification(true, fileName)
                 } else {
+                    moveBackupsFromOldDefaultFolder(getApplication())
                     val folder = getBackupFolder(false, "")
                     folder.mkdirs()
                     java.io.File(folder, fileName).writeText(content, Charsets.UTF_8)
                     addNotification("$mode Backup", "Saved: $fileName\nPath: ${folder.absolutePath}")
-                    postBackupNotification(true, "Saved: $fileName")
+                    postBackupNotification(true, fileName)
                 }
 
                 val now = System.currentTimeMillis()
@@ -1668,6 +1997,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     // Also clear merchant rules on clean restore
                     _merchantCategoryRules.value = emptyList()
                     saveMerchantCategoryRules(emptyList())
+                    // ...and Upcoming items + their Completed history
+                    repository.clearRecurringTransactions()
+                    saveUpcomingHistory(emptyList())
                 }
                 if (content.trimStart().startsWith("{")) {
                     restoreFromJsonContent(content, onComplete)
@@ -1982,18 +2314,21 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Export to CSV
+    // Excel / PDF export. Upcoming items come from the flow the top bar's Upcoming badge keeps collected
+    // (exports run on the main thread, so no database read here).
     fun getExcelData(): ByteArray {
         return ExcelExporter.exportToExcelBytes(
             allTransactions.value, allAccounts.value, allCustomCategories.value,
-            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value
+            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
+            upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
         )
     }
 
     fun getPdfData(): ByteArray {
         return PdfExporter.exportToPdfBytes(
             allTransactions.value, allAccounts.value, allCustomCategories.value,
-            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value
+            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
+            upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
         )
     }
 
@@ -2031,10 +2366,24 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         return com.example.utils.SmsParser.walletDisplayNameForRef(ref) != null || parsed.title == "PF Contribution"
     }
 
+    /**
+     * SMS scanning is a Pro feature: true while Pro is on; otherwise (a trial or pass that has just
+     * run out is switched off first) a note says so and the scan doesn't start.
+     */
+    private fun proAllowsSmsScan(): Boolean {
+        checkAndRevokeExpiredPro()
+        if (_isPaidFeaturesEnabled.value) return true
+        viewModelScope.launch { _toastMessage.emit("SMS scanning is a Pro feature. Upgrade to AutoLedger Pro to scan your inbox.") }
+        return false
+    }
+
     fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3) {
+        if (!proAllowsSmsScan()) return
         viewModelScope.launch {
             _isSmsParsing.value = true
             try {
+                // Real data is arriving: the first import replaces the sample data.
+                DemoData.clearIfActive(getApplication(), db.financeDao())
                 val contentResolver = context.contentResolver
                 val cursor = contentResolver.query(
                     android.net.Uri.parse("content://sms/inbox"),
@@ -2127,7 +2476,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 )
                             }
                             if (!duplicate && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
-                                val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                                val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                                 // EPFO passbook → store as BALANCE_UPDATE so it doesn't inflate income totals
                                 val txType = if (parsed.title == "PF Contribution") "BALANCE_UPDATE" else parsed.type
                                 val tx = TransactionEntry(
@@ -2386,9 +2735,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     /** Scans inbox for Wallet (Apay, NeuCoins) and EPFO PF Contribution SMS only. */
     fun scanWalletsPfInbox(context: android.content.Context, monthsBack: Int = 3) {
         if (_isWalletPfScanning.value) return  // prevent concurrent scans / race conditions
+        if (!proAllowsSmsScan()) return
         viewModelScope.launch {
             _isWalletPfScanning.value = true
             try {
+                DemoData.clearIfActive(getApplication(), db.financeDao())   // first import replaces the samples
                 val contentResolver = context.contentResolver
                 val cursor = contentResolver.query(
                     android.net.Uri.parse("content://sms/inbox"),
@@ -2435,7 +2786,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         // Skip PF Contribution INCOME when Bal Sync is ON — balance tracked by the Balance Sync snapshot
                         val skipPfIncome = false // parsed.title == "PF Contribution" && enableBalanceSync.value
                         if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName)) {
-                            val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                            val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                             val txType = parsed.type
                             val tx = TransactionEntry(
                                 title = parsed.title,
@@ -2679,6 +3030,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     ) {
         viewModelScope.launch {
             try {
+                DemoData.clearIfActive(getApplication(), db.financeDao())   // first import replaces the samples
                 val contentResolver = context.contentResolver
                 val cursor = contentResolver.query(
                     android.net.Uri.parse("content://sms/inbox"),
@@ -2814,7 +3166,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             // Skip PF Contribution INCOME when Bal Sync is ON
                             val skipPfIncome = parsed.title == "PF Contribution" && enableBalanceSync.value
                             if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
-                                val finalCategory = applyMerchantRulesToCategory(parsed.title) ?: parsed.category.name
+                                val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                                 val txType = parsed.type
                                 val tx = TransactionEntry(
                                     title = parsed.title,
@@ -3188,6 +3540,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             if (encrypted.isEmpty()) throw Exception("Invalid backup format: missing encrypted data")
             val plainJson = SecurityUtils.decrypt(encrypted, BACKUP_KEY)
             val payload = JSONObject(plainJson)
+            // A valid backup replaces the sample data instead of merging with it.
+            DemoData.clearIfActive(getApplication(), db.financeDao())
 
             // Load existing fingerprints for dedup — no destructive clear
             val existingTxFingerprints = repository.getAllTransactionsOnce()
@@ -3265,24 +3619,41 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
 
-            // Restore merchant → category rules (merge: add rules not already present)
+            // Restore merchant → category rules (merge: add rules not already present — one per
+            // pattern AND type, since a pattern may have both an expense and an income rule)
             val merchantRulesArray = payload.optJSONArray("merchantRules")
             if (merchantRulesArray != null && merchantRulesArray.length() > 0) {
-                val currentRules = _merchantCategoryRules.value.map { it.first.lowercase() }.toSet()
-                val toAdd = mutableListOf<Pair<String, String>>()
-                for (i in 0 until merchantRulesArray.length()) {
-                    val obj = merchantRulesArray.getJSONObject(i)
-                    val pattern = obj.optString("pattern", "").trim()
-                    val category = obj.optString("category", "").trim()
-                    if (pattern.isNotBlank() && category.isNotBlank() && pattern.lowercase() !in currentRules) {
-                        toAdd.add(pattern to category)
-                    }
-                }
+                fun ruleKey(r: MerchantCategoryRule) = "${r.pattern.lowercase()}|${r.type}"
+                val currentRules = _merchantCategoryRules.value.mapTo(mutableSetOf()) { ruleKey(it) }
+                val toAdd = parseMerchantCategoryRules(merchantRulesArray.toString())
+                    .map { it.copy(pattern = it.pattern.trim(), category = it.category.trim()) }
+                    .filter { it.pattern.isNotBlank() && it.category.isNotBlank() && ruleKey(it) !in currentRules }
                 if (toAdd.isNotEmpty()) {
-                    val merged = (toAdd + _merchantCategoryRules.value).distinctBy { it.first.lowercase() }
+                    val merged = (toAdd + _merchantCategoryRules.value).distinctBy { ruleKey(it) }
                     _merchantCategoryRules.value = merged
                     saveMerchantCategoryRules(merged)
                 }
+            }
+
+            // Restore Upcoming items + their Completed history (merge: skip ones already present)
+            val upcomingArray = payload.optJSONArray("upcoming")
+            if (upcomingArray != null && upcomingArray.length() > 0) {
+                fun upcomingKey(r: RecurringTransaction) = "${r.title}|${r.amount}|${r.type}|${r.frequency}|${r.startDate}"
+                val existingUpcomingKeys = repository.getAllRecurringTransactionsSync().mapTo(mutableSetOf()) { upcomingKey(it) }
+                for (i in 0 until upcomingArray.length()) {
+                    val rec = UpcomingSchedule.recurringFromJson(upcomingArray.optJSONObject(i)) ?: continue
+                    if (existingUpcomingKeys.add(upcomingKey(rec))) repository.insertRecurringTransaction(rec)
+                }
+            }
+            val upcomingHistoryArray = payload.optJSONArray("upcomingHistory")
+            if (upcomingHistoryArray != null && upcomingHistoryArray.length() > 0) {
+                fun historyKey(e: UpcomingDoneEntry) = "${e.title}|${e.type}|${e.amount}|${e.dueDate}"
+                // Read from storage rather than the in-memory copy, which may not have caught up yet
+                // with the sample entries removed when the samples were cleared above.
+                val currentHistory = UpcomingSchedule.parseHistory(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]"))
+                val knownKeys = currentHistory.mapTo(mutableSetOf()) { historyKey(it) }
+                val incoming = UpcomingSchedule.parseHistory(upcomingHistoryArray.toString()).filter { knownKeys.add(historyKey(it)) }
+                if (incoming.isNotEmpty()) saveUpcomingHistory(currentHistory + incoming)
             }
 
             _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
@@ -3297,6 +3668,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun restoreFromCsvLines(lines: List<String>, onComplete: (Boolean, String?) -> Unit) {
         try {
+            DemoData.clearIfActive(getApplication(), db.financeDao())   // restored data replaces the samples
             val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
             var section = ""
             var accountsRestored = 0
@@ -3448,6 +3820,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val budgetArray = backupJson.optJSONArray("budgets") ?: JSONArray()
 
             viewModelScope.launch {
+                DemoData.clearIfActive(getApplication(), db.financeDao())   // restored data replaces the samples
                 // Clear existing
                 repository.clearTransactions()
                 repository.clearBudgets()
@@ -3492,4 +3865,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
 enum class DisplayMode {
     DAILY, WEEKLY, MONTHLY, THREE_MONTHS, SIX_MONTHS, ONE_YEAR
+}
+
+/** The Pro that's on: the free trial, a paid pass that runs out, or the lifetime licence (worst to best). */
+enum class ProPlan(val label: String) {
+    TRIAL("Free trial"),
+    SACHET("Sachet Pass"),
+    ANNUAL("Annual Pass"),
+    LIFETIME("Lifetime License");
+
+    /** Paid for, unlike the free trial. */
+    val isPurchased: Boolean get() = this != TRIAL
 }

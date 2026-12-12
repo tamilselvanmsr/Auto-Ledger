@@ -11,6 +11,7 @@ import com.example.computeWalletBalances
 import com.example.data.CategoryResolver
 import com.example.data.Account
 import com.example.data.CustomCategory
+import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -54,7 +55,9 @@ object PdfExporter {
         accounts: List<Account>,
         customCategories: List<CustomCategory>,
         decimals: Int = 2,
-        indianFormat: Boolean = false
+        indianFormat: Boolean = false,
+        upcoming: List<RecurringTransaction> = emptyList(),
+        upcomingDone: List<UpcomingDoneEntry> = emptyList()
     ): ByteArray {
         amtFormat = amountDecimalFormat(decimals, indianFormat)
         // ─── Build monthly data ──────────────────────────────────────────────
@@ -172,7 +175,7 @@ object PdfExporter {
         val colM = floatArrayOf(M, M + 90f, M + 200f, M + 310f, M + 420f)
         drawTableHeader(
             cv, y, floatArrayOf(colM[0], colM[2] - 6f, colM[3] - 6f, colM[4] - 6f, PW - M - 6f),
-            arrayOf("Month", "Income", "Expense", "Net", "Grand Total"),
+            arrayOf("Month", "Income", "Expense", "Net", "Closing Balance"),
             booleanArrayOf(false, true, true, true, true)
         )
         y += 20f
@@ -191,6 +194,10 @@ object PdfExporter {
             cv.drawLine(M, y + 5f, PW - M, y + 5f, p(C_DIVIDER, strokeWidth = 0.5f))
             y += 18f
         }
+        // Closing Balance isn't a sum of the columns before it, so say what it is.
+        ensureSpace(14f)
+        cv.drawText(CLOSING_BALANCE_NOTE, M, y + 2f, paint(7.5f, C_MUTED))
+        y += 12f
 
         // ─── ACCOUNT BALANCES TABLE ───────────────────────────────────────────
         if (accounts.isNotEmpty()) {
@@ -258,6 +265,85 @@ object PdfExporter {
             }
         }
 
+        // ─── UPCOMING BILLS & INCOME ──────────────────────────────────────────
+        // Planned items (never part of any balance) by next due date, then the ones marked done.
+        val now = System.currentTimeMillis()
+        val planned = upcoming.filter { !it.autoLog }
+            .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { due -> item to due } }
+            .sortedBy { it.second }
+        if (planned.isNotEmpty() || upcomingDone.isNotEmpty()) {
+            finishAndNextPage()
+            cv.drawRoundRect(RectF(M, y, PW - M, y + 36f), 10f, 10f, p(C_BG_DARK))
+            cv.drawText("Upcoming Bills & Income", M + 14f, y + 24f, paint(14f, C_WHITE, bold = true))
+            y += 48f
+
+            val bills = planned.filter { it.first.type != "INCOME" }
+            val overdueBills = bills.filter { UpcomingSchedule.daysUntil(it.second, now) < 0 }
+            val cw = (PW - M * 2 - 16f) / 3f
+            drawCard(cv, "Bills to Pay", bills.sumOf { it.first.amount }, M, y, cw, C_EXP)
+            drawCard(cv, "Income Expected", planned.filter { it.first.type == "INCOME" }.sumOf { it.first.amount }, M + cw + 8f, y, cw, C_TEAL)
+            drawCard(cv, "Overdue Bills (${overdueBills.size})", overdueBills.sumOf { it.first.amount }, M + (cw + 8f) * 2, y, cw, C_PURPLE)
+            y += 62f
+
+            fun rowBackground(isInc: Boolean, alt: Boolean) = if (isInc) (if (alt) C_INC_ALT else C_INC_BG) else (if (alt) C_EXP_ALT else C_EXP_BG)
+
+            if (planned.isNotEmpty()) {
+                ensureSpace(66f)
+                cv.drawRoundRect(RectF(M, y, PW - M, y + 26f), 8f, 8f, p(C_BG_MID))
+                cv.drawText("Planned (${planned.size})", M + 10f, y + 18f, paint(10f, C_WHITE, bold = true))
+                y += 38f
+                val cols = floatArrayOf(M, M + 62f, M + 190f, M + 272f, M + 320f)
+                drawTableHeader(
+                    cv, y, floatArrayOf(cols[0], cols[1], cols[2], cols[3], cols[4], PW - M - 6f),
+                    arrayOf("Due", "Title", "Category", "Repeats", "Status", "Amount"),
+                    booleanArrayOf(false, false, false, false, false, true)
+                )
+                y += 20f
+                planned.forEachIndexed { idx, (item, due) ->
+                    ensureSpace(18f)
+                    val isInc = item.type == "INCOME"
+                    val days = UpcomingSchedule.daysUntil(due, now)
+                    cv.drawRect(M, y - 13f, PW - M, y + 5f, p(rowBackground(isInc, idx % 2 != 0)))
+                    cv.drawText(dateFormat.format(Date(due)), cols[0], y, paint(8.5f, C_TEXT))
+                    cv.drawText(trim(item.title, 22), cols[1], y, paint(8.5f, C_TEXT))
+                    cv.drawText(trim(CategoryResolver.resolve(item.category, customCategories).displayName, 14), cols[2], y, paint(8.5f, C_MUTED))
+                    cv.drawText(UpcomingSchedule.repeatsLabel(item.frequency), cols[3], y, paint(8.5f, C_MUTED))
+                    val statusPaint = paint(8.5f, if (days < 0) C_EXP else C_TEXT, bold = days < 0)
+                    cv.drawText(trim(UpcomingSchedule.statusLabel(item.type, days), 20), cols[4], y, statusPaint)
+                    cv.drawText(fmtAmt(if (isInc) item.amount else -item.amount), PW - M - 6f, y, paintRight(8.5f, if (isInc) C_INC else C_EXP, bold = true))
+                    y += 18f
+                }
+                y += 12f
+            }
+
+            if (upcomingDone.isNotEmpty()) {
+                val done = upcomingDone.sortedByDescending { it.doneAt }
+                ensureSpace(66f)
+                cv.drawRoundRect(RectF(M, y, PW - M, y + 26f), 8f, 8f, p(C_TEAL))
+                cv.drawText("Completed (${done.size})", M + 10f, y + 18f, paint(10f, C_WHITE, bold = true))
+                y += 38f
+                val cols = floatArrayOf(M, M + 62f, M + 124f, M + 280f, M + 380f)
+                drawTableHeader(
+                    cv, y, floatArrayOf(cols[0], cols[1], cols[2], cols[3], cols[4], PW - M - 6f),
+                    arrayOf("Due", "Done", "Title", "Category", "Repeats", "Amount"),
+                    booleanArrayOf(false, false, false, false, false, true)
+                )
+                y += 20f
+                done.forEachIndexed { idx, entry ->
+                    ensureSpace(18f)
+                    val isInc = entry.type == "INCOME"
+                    cv.drawRect(M, y - 13f, PW - M, y + 5f, p(rowBackground(isInc, idx % 2 != 0)))
+                    cv.drawText(dateFormat.format(Date(entry.dueDate)), cols[0], y, paint(8.5f, C_TEXT))
+                    cv.drawText(dateFormat.format(Date(entry.doneAt)), cols[1], y, paint(8.5f, C_MUTED))
+                    cv.drawText(trim(entry.title, 26), cols[2], y, paint(8.5f, C_TEXT))
+                    cv.drawText(trim(CategoryResolver.resolve(entry.category, customCategories).displayName, 16), cols[3], y, paint(8.5f, C_MUTED))
+                    cv.drawText(UpcomingSchedule.repeatsLabel(entry.frequency), cols[4], y, paint(8.5f, C_MUTED))
+                    cv.drawText(fmtAmt(if (isInc) entry.amount else -entry.amount), PW - M - 6f, y, paintRight(8.5f, if (isInc) C_INC else C_EXP, bold = true))
+                    y += 18f
+                }
+            }
+        }
+
         // ─── PER-MONTH SECTIONS ───────────────────────────────────────────────
         sections.sortedByDescending { it.month }.forEach { s ->
             finishAndNextPage()
@@ -271,7 +357,7 @@ object PdfExporter {
             val cw = (PW - M * 2 - 16f) / 3f
             drawCard(cv, "Carry Over",   s.openingBalance, M,              y, cw, Color.parseColor("#1D4ED8"))
             drawCard(cv, "Monthly Net",  s.net,            M + cw + 8f,    y, cw, if (s.net >= 0) C_TEAL else C_EXP)
-            drawCard(cv, "Grand Total",  s.closingBalance, M + (cw+8f)*2, y, cw, C_PURPLE)
+            drawCard(cv, "Closing Balance",  s.closingBalance, M + (cw+8f)*2, y, cw, C_PURPLE)
             y += 62f
 
             // Income vs expense for this month
@@ -339,7 +425,7 @@ object PdfExporter {
             ensureSpace(52f)
             drawSummaryRow(cv, "Carry Over Balance", s.openingBalance, y, C_ACCENT);  y += 18f
             drawSummaryRow(cv, "Monthly Net",        s.net,            y, if (s.net >= 0) C_TEAL else C_EXP); y += 18f
-            drawSummaryRow(cv, "Grand Total",        s.closingBalance, y, C_PURPLE);  y += 18f
+            drawSummaryRow(cv, "Closing Balance",    s.closingBalance, y, C_PURPLE);  y += 18f
         }
 
         drawPageFooter(cv, pageNum)

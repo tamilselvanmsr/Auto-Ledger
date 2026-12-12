@@ -491,6 +491,75 @@ class SmsParserTest {
         ))
     }
 
+    // ─── Not a transaction: AutoPay / scheduled-debit notices ────────────────
+
+    @Test fun `HDFC AutoPay alert for an upcoming card bill is not a transaction`() {
+        val alert = "AutoPay Alert! Your HDFC Bank Credit Card 9407 bill Total Amt: Rs.32638 will be deducted from your A/C 9553 " +
+            "on 18/DEC/2026. Ignore if paid"
+        assertNull(SmsParser.parseOffline(alert, "HD-HDFC-T"))
+        // A hard exclusion: importing a pasted SMS or custom scan rules can't bring it back.
+        assertNull(SmsParser.parseOffline(alert, "HD-HDFC-T", bypassExclusionFilter = true))
+    }
+
+    @Test fun `announced debits and credits and AutoPay set-up or failure messages are not transactions`() {
+        listOf(
+            "Your HDFC Bank Credit Card XX9407 will be debited with Rs.649.00 on 18-12-2026 towards Netflix under UPI AutoPay." to "HD-HDFC-T",
+            "Rs 15,000.00 will be auto-debited from your account XX5678 on 05-Jan-2027 towards your ICICI Bank Credit Card XX1234." to "JD-ICICI-S",
+            "AutoPay Alert! HDFC Bank Credit Card 9407 bill of Rs.32638 on 18/DEC/2026 from A/C 9553. Ignore if paid" to "HD-HDFC-T",
+            "Refund of Rs.500 will be credited to your HDFC Bank Card XX1234 within 7 days." to "HD-HDFC-T",
+            "UPI AutoPay of Rs.649 for Netflix set up successfully on A/c XX1234." to "HD-HDFC-T",
+            "UPI AutoPay of Rs.649 for Netflix from A/c XX1234 failed. Please retry." to "HD-HDFC-T"
+        ).forEach { (sms, sender) -> assertNull(sms, SmsParser.parseOffline(sms, sender)) }
+    }
+
+    @Test fun `completed AutoPay payments are still imported`() {
+        val upi = SmsParser.parseOffline("Rs.649.00 debited from A/c XX1234 on 18-12-26 towards Netflix via UPI AutoPay.", "HD-HDFC-T")
+        assertNotNull(upi)
+        assertEquals("EXPENSE", upi!!.type)
+        assertEquals(649.0, upi.amount, 0.01)
+        // No transaction verb besides "executed successfully".
+        val executed = SmsParser.parseOffline(
+            "AutoPay of INR 649.00 for Netflix executed successfully on 05-12-2026 from A/c no. XX1234.",
+            "AX-AXIS-T"
+        )
+        assertNotNull(executed)
+        assertEquals("EXPENSE", executed!!.type)
+        assertEquals(649.0, executed.amount, 0.01)
+    }
+
+    @Test fun `a spend that also mentions something still to come is still imported`() {
+        val result = SmsParser.parseOffline(
+            "Rs.500 spent on HDFC Bank Card XX1234 at AMAZON on 16-12-26. Reward points will be credited in 3 days.",
+            "HD-HDFC-T"
+        )
+        assertNotNull(result)
+        assertEquals("EXPENSE", result!!.type)
+        assertEquals(500.0, result.amount, 0.01)
+    }
+
+    @Test fun `HDFC average balance alert is not a transaction`() {
+        val alert = "Alert! HDFC Bank A/c XXXX2722 Avg. bal. maintained as on 10-DEC-26: Rs 3055.48 " +
+            "Avoid non-maintenance charges by maintaining Avg. bal. of Rs 5000 in DEC-2026"
+        assertNull(SmsParser.parseOffline(alert, "HD-HDFC-T"))
+        assertNull(SmsParser.parseOffline(alert, "HD-HDFC-T", bypassExclusionFilter = true))
+        // "charges" isn't a transaction keyword (only "charged" is).
+        assertFalse(SmsFilterUtility.isValidTransactionSms(alert))
+    }
+
+    @Test fun `card charges and fee debits are still imported`() {
+        val charged = SmsParser.parseOffline("INR 1,250.00 charged to your HDFC Bank Credit Card XX9407 at AMAZON on 12-DEC-26.", "HD-HDFC-T")
+        assertNotNull(charged)
+        assertEquals("EXPENSE", charged!!.type)
+        assertEquals(1250.0, charged.amount, 0.01)
+        val fee = SmsParser.parseOffline(
+            "Rs.590.00 debited from HDFC Bank A/c XX2722 on 05-DEC-26 towards non-maintenance charges for NOV-26.",
+            "HD-HDFC-T"
+        )
+        assertNotNull(fee)
+        assertEquals("EXPENSE", fee!!.type)
+        assertEquals(590.0, fee.amount, 0.01)
+    }
+
     // ─── Amount parsing edge cases ────────────────────────────────────────────
 
     @Test fun `Indian comma-formatted amount parsed correctly`() {
@@ -603,6 +672,21 @@ class SmsParserTest {
         assertEquals(1791.36, result.availableBalance ?: 0.0, 0.01)
     }
 
+    @Test fun `HDFC NEFT credit is titled with the sender's name, not the bank`() {
+        // "NEFT Cr-<IFSC>-<sender>-<beneficiary>-<ref>": the sender (minus its salary remark) is the payee.
+        val result = SmsParser.parseOffline(
+            "Update! INR 1,04,968.00 deposited in HDFC Bank A/c\nXX1234 on 30-NOV-26 for NEFT\n" +
+                "Cr-ABCDE1234-SALARYPAYMENTFORNOV2 Hlewlett\nPackard (Indial) Softw-User\n" +
+                "M-ABCDH00012345678.Avl bal INR 1,05,273.61. Cheque\ndeposits in A/C are subject to clearing",
+            "VM-HDFC-S"
+        )
+        assertNotNull(result)
+        assertEquals("INCOME", result!!.type)
+        assertEquals(104968.0, result.amount, 0.01)
+        assertEquals("Hlewlett Packard (Indial) Softw", result.title)
+        assertEquals(ExpenseCategory.SALARY, result.category)
+    }
+
     // ─── Category: EXPENSE types ─────────────────────────────────────────────
     // Each test verifies that inferCategory() maps to the correct ExpenseCategory
     // based on the extracted merchant title or lowerBody keywords.
@@ -635,6 +719,11 @@ class SmsParserTest {
     @Test fun `Category TRANSPORT - Ola cab`() {
         val r = expenseAt("OLA CABS", 200.0)
         assertNotNull(r); assertEquals(ExpenseCategory.TRANSPORT, r!!.category)
+    }
+
+    @Test fun `Category FRUITS - Palamuthircholai is not taken for Ola`() {
+        val r = expenseAt("MS PALAMUTHIRCHOLAI", 240.0)
+        assertNotNull(r); assertEquals(ExpenseCategory.FRUITS, r!!.category)
     }
 
     @Test fun `Category GROCERIES - Dmart`() {
