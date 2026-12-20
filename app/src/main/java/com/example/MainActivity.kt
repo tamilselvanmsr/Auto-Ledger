@@ -1122,8 +1122,10 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                             }
                             // A bought Pro (a pass or the lifetime licence, not the free trial) adds "PRO" right after the
                             // title, raised like an exponent until the tops of its capitals are level with the title's.
+                            // The title with its PRO is nudged 1.5dp toward the tile and 3dp down (placement only, so the
+                            // tile and the icons on the right stay where they are).
                             val proPurchased = isPaidMain && proPlan?.isPurchased == true
-                            Row(modifier = Modifier.weight(1f, fill = false)) {
+                            Row(modifier = Modifier.weight(1f, fill = false).offset(x = (-1.5).dp, y = 3.dp)) {
                                 Text(
                                     text = "AutoLedger",
                                     fontWeight = FontWeight.Bold,
@@ -10032,7 +10034,7 @@ fun AutoScanHubScreen(
                                     }
                                 }
                         )
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(16.dp))
                         Text("Offline SMS Scanner", fontWeight = FontWeight.Bold, fontSize = 21.sp, color = c.text, textAlign = TextAlign.Center)
                         Text(
                             "Secure · automated · private",
@@ -14181,23 +14183,65 @@ fun ProUpgradeDialog(
                     }
 
                     // ── This month's auto-tracking ──────────────────────────────
+                    // The count in its own tile, what it means beside it, and the typing it saved as a chip.
                     if (autoTrackedThisMonth > 0) {
+                        // About 30 seconds of typing per record, rounded up to whole minutes.
+                        val savedMinutes = (autoTrackedThisMonth + 1) / 2
+                        val savedText = when {
+                            savedMinutes < 60 -> "$savedMinutes min"
+                            savedMinutes % 60 == 0 -> "${savedMinutes / 60} h"
+                            else -> "${savedMinutes / 60} h ${savedMinutes % 60} min"
+                        }
                         Surface(
-                            color = c.accent.copy(alpha = 0.08f),
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.25f)),
+                            color = c.accent.copy(alpha = 0.06f),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(1.dp, c.accent.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
-                                modifier = Modifier.padding(14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.AutoMirrored.Filled.TrendingUp, contentDescription = null, tint = c.accent, modifier = Modifier.size(22.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(58.dp)
+                                        .background(c.accent.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
+                                        .border(1.dp, c.accent.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
+                                        .padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    ShrinkingSingleLineText(
+                                        text = "$autoTrackedThisMonth",
+                                        color = c.accent,
+                                        initialFontSize = 24f,
+                                        minFontSize = 12f,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("This month we auto-tracked", fontSize = 11.sp, color = c.textSecondary)
-                                    Text("$autoTrackedThisMonth transactions", fontWeight = FontWeight.ExtraBold, fontSize = 18.sp, color = c.accent)
-                                    Text("saving you hours of typing", fontSize = 11.sp, color = c.textSecondary)
+                                    Text("Auto-tracked this month", fontWeight = FontWeight.Bold, fontSize = 14.sp, lineHeight = 18.sp, color = c.text)
+                                    Text("Transactions filed straight from your SMS", fontSize = 11.sp, lineHeight = 14.sp, color = c.textSecondary)
+                                    Spacer(Modifier.height(7.dp))
+                                    Surface(color = c.income.copy(alpha = 0.12f), shape = RoundedCornerShape(8.dp)) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            Icon(Icons.Default.Timer, contentDescription = null, tint = c.income, modifier = Modifier.size(12.dp))
+                                            Text(
+                                                "About $savedText of typing saved",
+                                                fontSize = 11.sp,
+                                                lineHeight = 14.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = c.income,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
