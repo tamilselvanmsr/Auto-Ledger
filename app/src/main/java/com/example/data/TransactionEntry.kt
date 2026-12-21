@@ -3,7 +3,15 @@ package com.example.data
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "transactions")
+@Entity(
+    tableName = "transactions",
+    indices = [
+        androidx.room.Index(value = ["timestamp"]),
+        androidx.room.Index(value = ["amount", "type", "timestamp"]),
+        androidx.room.Index(value = ["category", "timestamp"]),
+        androidx.room.Index(value = ["smsBody"], name = "index_transactions_sms_body")
+    ]
+)
 data class TransactionEntry(
     @PrimaryKey(autoGenerate = true) val id: Int = 0,
     val title: String,

@@ -108,6 +108,61 @@ private data class PendingInlineSync(
     val sender: String
 )
 
+private class TransactionDuplicateIndex(initialTransactions: List<TransactionEntry>) {
+    private companion object {
+        val incomeReferencePattern = Regex("\\[IncRef: ([^\\]]+)]")
+    }
+
+    private val byAmountAndType = mutableMapOf<Pair<Double, String>, MutableList<TransactionEntry>>()
+    private val bySmsBody = mutableMapOf<String, MutableList<TransactionEntry>>()
+    private val byReference = mutableMapOf<String, MutableList<TransactionEntry>>()
+
+    init {
+        initialTransactions.forEach(::add)
+    }
+
+    fun add(transaction: TransactionEntry) {
+        byAmountAndType.getOrPut(transaction.amount to transaction.type) { mutableListOf() }.add(transaction)
+        transaction.smsBody?.let { body ->
+            bySmsBody.getOrPut(body) { mutableListOf() }.add(transaction)
+            com.example.utils.SmsParser.getReferenceNumber(body)?.let { reference ->
+                byReference.getOrPut(reference) { mutableListOf() }.add(transaction)
+            }
+        }
+        incomeReferencePattern.find(transaction.note.orEmpty())
+            ?.groupValues?.getOrNull(1)
+            ?.let { reference -> byReference.getOrPut(reference) { mutableListOf() }.add(transaction) }
+    }
+
+    fun isDuplicate(
+        incomingSmsBody: String,
+        incomingTitle: String,
+        incomingAmount: Double,
+        incomingType: String,
+        incomingTimestamp: Long,
+        incomingReference: String?,
+        incomingAccountName: String
+    ): Boolean {
+        val candidates = linkedSetOf<TransactionEntry>()
+        candidates.addAll(bySmsBody[incomingSmsBody].orEmpty())
+        candidates.addAll(byAmountAndType[incomingAmount to incomingType].orEmpty())
+        candidates.addAll(byAmountAndType[incomingAmount to "TRANSFER"].orEmpty())
+        incomingReference?.let { candidates.addAll(byReference[it].orEmpty()) }
+        return candidates.any { existing ->
+            isDuplicateImportedTransaction(
+                existing = existing,
+                incomingSmsBody = incomingSmsBody,
+                incomingTitle = incomingTitle,
+                incomingAmount = incomingAmount,
+                incomingType = incomingType,
+                incomingTimestamp = incomingTimestamp,
+                incomingReference = incomingReference,
+                incomingAccountName = incomingAccountName
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class FinanceViewModel(application: Application) : AndroidViewModel(application) {
     private val TAG = "FinanceViewModel"
@@ -2004,7 +2059,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (content.trimStart().startsWith("{")) {
                     restoreFromJsonContent(content, onComplete)
                 } else {
-                    restoreFromCsvLines(content.lines(), onComplete)
+                    restoreFromCsvLines(content.lineSequence(), onComplete)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "executeRestore failed: ${e.message}", e)
@@ -2022,7 +2077,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (content.trimStart().startsWith("{")) {
                     restoreFromJsonContent(content, onComplete)
                 } else {
-                    restoreFromCsvLines(content.lines(), onComplete)
+                    restoreFromCsvLines(content.lineSequence(), onComplete)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "restoreFromBackupUri(cb) failed: ${e.message}", e)
@@ -2314,22 +2369,46 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Excel / PDF export. Upcoming items come from the flow the top bar's Upcoming badge keeps collected
-    // (exports run on the main thread, so no database read here).
-    fun getExcelData(): ByteArray {
-        return ExcelExporter.exportToExcelBytes(
+    // Excel / PDF export. Upcoming items come from the flow the top bar's Upcoming badge keeps collected.
+    // Heavy rendering and byte generation run on Dispatchers.IO.
+    suspend fun getExcelData(): ByteArray = withContext(Dispatchers.IO) {
+        ExcelExporter.exportToExcelBytes(
             allTransactions.value, allAccounts.value, allCustomCategories.value,
             decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
             upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
         )
     }
 
-    fun getPdfData(): ByteArray {
-        return PdfExporter.exportToPdfBytes(
+    suspend fun getPdfData(): ByteArray = withContext(Dispatchers.IO) {
+        PdfExporter.exportToPdfBytes(
             allTransactions.value, allAccounts.value, allCustomCategories.value,
             decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
             upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
         )
+    }
+
+    suspend fun writeExcelToUri(context: android.content.Context, uri: android.net.Uri) = withContext(Dispatchers.IO) {
+        val output = context.contentResolver.openOutputStream(uri)
+            ?: throw java.io.IOException("Could not open Excel destination")
+        output.use {
+            ExcelExporter.exportToExcel(
+                it, allTransactions.value, allAccounts.value, allCustomCategories.value,
+                decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
+                upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
+            )
+        }
+    }
+
+    suspend fun writePdfToUri(context: android.content.Context, uri: android.net.Uri) = withContext(Dispatchers.IO) {
+        val output = context.contentResolver.openOutputStream(uri)
+            ?: throw java.io.IOException("Could not open PDF destination")
+        output.use {
+            PdfExporter.exportToPdf(
+                it, allTransactions.value, allAccounts.value, allCustomCategories.value,
+                decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
+                upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
+            )
+        }
     }
 
     // Cloud Synchronization Simulation (Simulates encrypted backup to cloud storage)
@@ -2379,7 +2458,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3) {
         if (!proAllowsSmsScan()) return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _isSmsParsing.value = true
             try {
                 // Real data is arriving: the first import replaces the sample data.
@@ -2405,6 +2484,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
                 val projectedTransactions = allTransactions.value.toMutableList()
+                val duplicateIndex = TransactionDuplicateIndex(projectedTransactions)
                 // Bug 2: clear stale cache so deleted accounts can be recreated
                 createdAccountsCache.clear()
                 if (cursor != null) {
@@ -2450,31 +2530,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             if (matchesSmsBlocklistPattern(sender)) continue
 
                             val walletName = ensureAccountExists(parsed.accountRef, sender, body) ?: continue
-                            val potentialDuplicates = repository.getPotentialDuplicates(parsed.amount, parsed.type, targetTime)
                             val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-                            val duplicate = allTransactions.value.any { existing ->
-                                isDuplicateImportedTransaction(
-                                    existing = existing,
-                                    incomingSmsBody = body,
-                                    incomingTitle = parsed.title,
-                                    incomingAmount = parsed.amount,
-                                    incomingType = parsed.type,
-                                    incomingTimestamp = targetTime,
-                                    incomingReference = incomingRef,
-                                    incomingAccountName = walletName
-                                )
-                            } || potentialDuplicates.any { existing ->
-                                isDuplicateImportedTransaction(
-                                    existing = existing,
-                                    incomingSmsBody = body,
-                                    incomingTitle = parsed.title,
-                                    incomingAmount = parsed.amount,
-                                    incomingType = parsed.type,
-                                    incomingTimestamp = targetTime,
-                                    incomingReference = incomingRef,
-                                    incomingAccountName = walletName
-                                )
-                            }
+                            val duplicate = duplicateIndex.isDuplicate(
+                                body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName
+                            )
                             if (!duplicate && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
                                 val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
                                 // EPFO passbook → store as BALANCE_UPDATE so it doesn't inflate income totals
@@ -2490,6 +2549,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     note = "[Acc: $walletName]"
                                 )
                                 pendingPass1.add(PendingTxItem(tx, incomingRef, walletName, parsed.availableLimit, parsed.accountRef, parsed.availableBalance))
+                                duplicateIndex.add(tx)
                             }
                         }
                     }
@@ -2502,6 +2562,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     //   (e.g. "to the credit of A/c XXXXX9553") AND a bank-channel keyword.
                     val usedInPass1 = mutableSetOf<Int>()
                     val pendingInlineSyncs = mutableListOf<PendingInlineSync>()
+                    val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
+                    val refIndex = mutableMapOf<Pair<String, Double>, MutableList<Int>>()
+                    val amountIndex = mutableMapOf<Double, MutableList<Int>>()
+                    pendingPass1.forEachIndexed { index, item ->
+                        item.refNo?.let { ref ->
+                            refIndex.getOrPut(ref to item.tx.amount) { mutableListOf() }.add(index)
+                        }
+                        amountIndex.getOrPut(item.tx.amount) { mutableListOf() }.add(index)
+                    }
                     for (i in pendingPass1.indices) {
                         if (i in usedInPass1) continue
                         val item = pendingPass1[i]
@@ -2511,10 +2580,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         } else {
                             // Priority 1: same ref number
                             val refMatch = if (item.refNo != null) {
-                                pendingPass1.indices.firstOrNull { j ->
+                                refIndex[item.refNo to item.tx.amount]?.firstOrNull { j ->
                                     j != i && j !in usedInPass1 &&
-                                    pendingPass1[j].refNo == item.refNo &&
-                                    pendingPass1[j].tx.amount == item.tx.amount &&
                                     pendingPass1[j].tx.type != item.tx.type &&
                                     pendingPass1[j].tx.type in listOf("EXPENSE", "INCOME")
                                 }
@@ -2522,9 +2589,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
                             // Priority 2: cross-bank NEFT/RTGS — no shared ref number
                             val crossBankMatch = if (refMatch == null) {
-                                pendingPass1.indices.firstOrNull { j ->
+                                amountIndex[item.tx.amount]?.firstOrNull { j ->
                                     j != i && j !in usedInPass1 &&
-                                    pendingPass1[j].tx.amount == item.tx.amount &&
                                     pendingPass1[j].tx.type != item.tx.type &&
                                     pendingPass1[j].tx.type in listOf("EXPENSE", "INCOME") &&
                                     pendingPass1[j].walletName != item.walletName &&
@@ -2567,13 +2633,13 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     "[Acc: ${expItem.walletName}][To: ${incItem.walletName}][T:A]$incRefTag"
                                 }
                             )
-                            repository.insertTransaction(transferTx)
+                            pendingDatabaseInserts.add(transferTx)
                             projectedTransactions.add(transferTx)
                             newImportedFingerprints.add("${transferTx.title}|${transferTx.amount}|TRANSFER|${transferTx.timestamp}")
                             matchedCount++
                         } else {
                             usedInPass1 += i
-                            repository.insertTransaction(item.tx)
+                            pendingDatabaseInserts.add(item.tx)
                             adjustCcAvailableLimit(item.tx.note, item.tx.amount, item.tx.type, reverse = false, txTimestamp = item.tx.timestamp)
                             projectedTransactions.add(item.tx)
                             newImportedFingerprints.add("${item.tx.title}|${item.tx.amount}|${item.tx.type}|${item.tx.timestamp}")
@@ -2600,12 +2666,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
 
+                    repository.insertTransactions(pendingDatabaseInserts)
+
                     // Replay deferred inline Balance Syncs oldest-first so each one's "unexplained
                     // delta" is computed against every earlier same-account transaction from this
                     // scan, regardless of the order their source SMS appeared in the inbox.
                     for (sync in pendingInlineSyncs.sortedBy { it.timestamp }) {
                         if (createBalanceAdjustIfNeeded(
-                            sync.account, sync.reportedBalance, sync.timestamp, sync.smsBody, sync.sender, projectedTransactions
+                            sync.account, sync.reportedBalance, sync.timestamp, sync.smsBody, sync.sender
                         )) {
                             newImportedFingerprints.add("Balance Sync|${sync.reportedBalance}|BALANCE_UPDATE|${sync.timestamp}")
                         }
@@ -2650,7 +2718,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                             // (previously via deleteAllBalanceSyncForAccount), which was corrupting
                                             // every past period's running balance the next time it was viewed.
                                             if (createBalanceAdjustIfNeeded(
-                                                linkedAcc, snapshot, smsDate, body, sender, projectedTransactions,
+                                                linkedAcc, snapshot, smsDate, body, sender,
                                                 extraNoteTags = com.example.utils.ccSnapshotTags(creditLimit, availLimit),
                                                 notificationOverride = "CC Limits Updated" to
                                                     "${linkedAcc.name}: Credit Limit \u20b9${"%.2f".format(prevCreditLimit)} \u2192 \u20b9${"%.2f".format(creditLimit)}, " +
@@ -2665,9 +2733,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                         // loses adjustments for expenses/income that arrived AFTER the CC Summary.
                                         if (parsed.availableLimit != null) {
                                             var adjustedAvail = parsed.availableLimit
-                                            for (tx in projectedTransactions) {
+                                            for (tx in repository.getTransactionsForAccountAfter(linkedAcc.name, smsDate)) {
                                                 if ((tx.type == "EXPENSE" || tx.type == "INCOME")
-                                                    && tx.timestamp > smsDate
                                                     && tx.getAccountName() == linkedAcc.name) {
                                                     adjustedAvail += if (tx.type == "EXPENSE") -tx.amount else tx.amount
                                                 }
@@ -2691,7 +2758,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     // so that the display formula (creditLimit + bal) gives the correct available credit.
                                     val snapshotBal = if (linkedAcc.type == "CREDIT_CARD" && linkedAcc.creditLimit > 0)
                                         bal - linkedAcc.creditLimit else bal
-                                    if (createBalanceAdjustIfNeeded(linkedAcc, snapshotBal, targetTime, body, sender, projectedTransactions)) {
+                                    if (createBalanceAdjustIfNeeded(linkedAcc, snapshotBal, targetTime, body, sender)) {
                                         newImportedFingerprints.add("Balance Sync|${snapshotBal}|BALANCE_UPDATE|$targetTime")
                                         matchedCount++
                                     }
@@ -2736,7 +2803,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun scanWalletsPfInbox(context: android.content.Context, monthsBack: Int = 3) {
         if (_isWalletPfScanning.value) return  // prevent concurrent scans / race conditions
         if (!proAllowsSmsScan()) return
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             _isWalletPfScanning.value = true
             try {
                 DemoData.clearIfActive(getApplication(), db.financeDao())   // first import replaces the samples
@@ -2757,7 +2824,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val cutoffTime = cal.timeInMillis
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
-                val projectedTransactions = allTransactions.value.toMutableList()
+                val duplicateIndex = TransactionDuplicateIndex(allTransactions.value)
+                val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
                 createdAccountsCache.clear()
 
                 if (cursor != null) {
@@ -2776,13 +2844,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
                         val targetTime = parsed.parsedTimestamp ?: smsDate
                         val walletName = ensureAccountExists(parsed.accountRef, sender, body) ?: continue
-                        val potentialDuplicates = repository.getPotentialDuplicates(parsed.amount, parsed.type, targetTime)
                         val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-                        val duplicate = allTransactions.value.any { existing ->
-                            isDuplicateImportedTransaction(existing, body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName)
-                        } || potentialDuplicates.any { existing ->
-                            isDuplicateImportedTransaction(existing, body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName)
-                        }
+                        val duplicate = duplicateIndex.isDuplicate(
+                            body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName
+                        )
                         // Skip PF Contribution INCOME when Bal Sync is ON — balance tracked by the Balance Sync snapshot
                         val skipPfIncome = false // parsed.title == "PF Contribution" && enableBalanceSync.value
                         if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName)) {
@@ -2798,9 +2863,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 timestamp = targetTime,
                                 note = "[Acc: $walletName]"
                             )
-                            repository.insertTransaction(tx)
+                            pendingDatabaseInserts.add(tx)
+                            duplicateIndex.add(tx)
                             adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
-                            projectedTransactions.add(tx)
                             newImportedFingerprints.add("${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}")
                             matchedCount++
                         }
@@ -2814,7 +2879,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             val walAcc = repository.getAccountByRef(parsed.accountRef ?: "")
                                 ?: allAccounts.value.find { it.name == walletName }
                             if (walAcc != null) {
-                                val inserted = createBalanceAdjustIfNeeded(walAcc, parsed.availableBalance!!, targetTime + 1, body, sender, projectedTransactions)
+                                repository.insertTransactions(pendingDatabaseInserts)
+                                pendingDatabaseInserts.clear()
+                                val inserted = createBalanceAdjustIfNeeded(walAcc, parsed.availableBalance!!, targetTime + 1, body, sender)
                                 if (inserted) {
                                     newImportedFingerprints.add("Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}")
                                     matchedCount++
@@ -2823,6 +2890,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     cursor.close()
+                    repository.insertTransactions(pendingDatabaseInserts)
                 }
 
                 if (newImportedFingerprints.isNotEmpty()) {
@@ -2853,7 +2921,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         timestamp: Long,
         smsBody: String,
         sender: String,
-        projectedTransactions: MutableList<TransactionEntry>,
         extraNoteTags: String = "",
         notificationOverride: Pair<String, String>? = null
     ): Boolean {
@@ -2866,19 +2933,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         // since). Comparing straight against the previous snapshot's raw amount (the old way)
         // double-counted every transaction that happened in between, so routine spending showed
         // up as a huge "delta" even though it was already tracked.
-        // Some callers seed `projectedTransactions` from `allTransactions.value` at the start of
-        // a whole scan and append to it as they go (so it's already complete on its own); others
-        // pass a short-lived, un-seeded list that only holds what THIS single call just inserted
-        // (relying on `allTransactions.value` for all prior history). Fingerprint-dedup the merge
-        // instead of assuming either shape, so a transaction already reflected in the live
-        // `allTransactions` StateFlow isn't ALSO double-counted via `projectedTransactions`.
         val prevSnap = repository.getLatestBalanceAnchorAmount(account.name)
         val expectedBalance = if (prevSnap != null) {
-            fun fp(t: TransactionEntry) = "${t.title}|${t.amount}|${t.type}|${t.timestamp}"
-            val projectedFps = projectedTransactions.mapTo(mutableSetOf()) { fp(it) }
-            val combined = allTransactions.value.filter { fp(it) !in projectedFps } + projectedTransactions
+            val accountTransactions = repository.getTransactionsForAccountBefore(account.name, timestamp)
             computeWalletBalances(
-                combined.filter { it.timestamp < timestamp },
+                accountTransactions,
                 listOf(account), true, false
             )[account.name] ?: prevSnap
         } else null
@@ -2895,7 +2954,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         val inserted = repository.upsertBalanceSync(account.name, timestamp, tx)
         if (!inserted) return false
 
-        projectedTransactions.add(tx)
         val delta = if (expectedBalance != null) reportedBalance - expectedBalance else null
         val deltaTxt = if (delta != null) {
             val sign = if (delta >= 0) "+" else "-"
@@ -3028,7 +3086,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         customPatterns: List<String>,
         monthsBack: Int = 3
     ) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             try {
                 DemoData.clearIfActive(getApplication(), db.financeDao())   // first import replaces the samples
                 val contentResolver = context.contentResolver
@@ -3049,7 +3107,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val cutoffTime = cal.timeInMillis
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
-                val projectedTransactions = allTransactions.value.toMutableList()
+                val duplicateIndex = TransactionDuplicateIndex(allTransactions.value)
                 // Bug 2: clear stale cache so deleted accounts can be recreated on rescan
                 createdAccountsCache.clear()
                 // Separate inclusion patterns from exclusion patterns (prefix '!')
@@ -3059,7 +3117,19 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     .map { it.trimStart().removePrefix("!").trim().removeSurrounding("(", ")").trim().lowercase() }
                     .filter { it.isNotBlank() }
                 val allPatterns = (forcePatterns + positiveCustom).map { it.trim().lowercase() }.filter { it.isNotBlank() }.distinct()
+                val compiledNegativePatterns = negativePatterns.map { pattern ->
+                    pattern to runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+                }
+                val compiledAllPatterns = allPatterns.map { pattern ->
+                    pattern to runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }.getOrNull()
+                }
+                val helperTokens = allPatterns.flatMap { pattern ->
+                    pattern.split(Regex("[^A-Za-z0-9@._-]+"))
+                        .map { it.trim() }
+                        .filter { it.length > 1 }
+                }.distinct()
                 val importDetails = mutableListOf<String>() // tracks per-tx detail for notification
+                val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
 
                 if (cursor != null) {
                     val bodyIndex = cursor.getColumnIndex("body")
@@ -3076,9 +3146,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         // Skip if body matches any exclusion pattern (custom pattern starting with !)
                         if (negativePatterns.isNotEmpty()) {
                             val lb = body.lowercase()
-                            val isExcluded = negativePatterns.any { pattern ->
-                                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(body) }
-                                    .getOrDefault(lb.contains(pattern))
+                            val isExcluded = compiledNegativePatterns.any { (pattern, regex) ->
+                                regex?.containsMatchIn(body) ?: lb.contains(pattern)
                             }
                             if (isExcluded) continue
                         }
@@ -3087,9 +3156,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         // When force patterns are configured, ONLY include SMS that match a selected key —
                         // global INCLUSION_KEYWORDS from SmsFilterUtility are intentionally bypassed here.
                         val lowerBodyForMatch = body.lowercase()
-                        val customPatternMatchesBody = allPatterns.isNotEmpty() && allPatterns.any { pattern ->
-                            runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(body) }
-                                .getOrDefault(lowerBodyForMatch.contains(pattern))
+                        val customPatternMatchesBody = allPatterns.isNotEmpty() && compiledAllPatterns.any { (pattern, regex) ->
+                            regex?.containsMatchIn(body) ?: lowerBodyForMatch.contains(pattern)
                         }
                         if (allPatterns.isNotEmpty() && !customPatternMatchesBody) continue
 
@@ -3103,12 +3171,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         if (parsed == null && customPatternMatchesBody) {
                             val assistedBody = buildString {
                                 append(body)
-                                val helpers = allPatterns.flatMap { p ->
-                                    p.split(Regex("[^A-Za-z0-9@._-]+"))
-                                        .map { it.trim() }
-                                        .filter { it.length > 1 }
-                                }.distinct()
-                                if (helpers.isNotEmpty()) { append(' '); append(helpers.joinToString(" ")) }
+                                if (helperTokens.isNotEmpty()) { append(' '); append(helperTokens.joinToString(" ")) }
                             }
                             parsed = com.example.utils.SmsParser.parseOffline(assistedBody, sender, smsDate, true)
                         }
@@ -3130,7 +3193,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                             linkedAcc = repository.getAccountByRef(ref)
                                         }
                                         if (linkedAcc != null && !matchesSmsBlocklistPattern(linkedAcc.name) && !matchesSmsBlocklistPattern(sender)) {
-                                            if (createBalanceAdjustIfNeeded(linkedAcc, bal, targetTime, body, sender, projectedTransactions)) {
+                                            repository.insertTransactions(pendingDatabaseInserts)
+                                            pendingDatabaseInserts.clear()
+                                            if (createBalanceAdjustIfNeeded(linkedAcc, bal, targetTime, body, sender)) {
                                                 newImportedFingerprints.add("Balance Sync|$bal|BALANCE_UPDATE|$targetTime")
                                                 matchedCount++
                                             }
@@ -3156,13 +3221,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             if (matchesSmsBlocklistPattern(sender)) continue
 
                             val walletName = ensureAccountExists(parsed.accountRef, sender, body) ?: continue
-                            val potentialDuplicates = repository.getPotentialDuplicates(parsed.amount, parsed.type, targetTime)
                             val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-                            val duplicate = allTransactions.value.any { existing ->
-                                isDuplicateImportedTransaction(existing, body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName)
-                            } || potentialDuplicates.any { existing ->
-                                isDuplicateImportedTransaction(existing, body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName)
-                            }
+                            val duplicate = duplicateIndex.isDuplicate(
+                                body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName
+                            )
                             // Skip PF Contribution INCOME when Bal Sync is ON
                             val skipPfIncome = parsed.title == "PF Contribution" && enableBalanceSync.value
                             if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName) && !matchesSmsBlocklistPattern(sender)) {
@@ -3178,7 +3240,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     timestamp = targetTime,
                                     note = "[Acc: $walletName]"
                                 )
-                                repository.insertTransaction(tx)
+                                pendingDatabaseInserts.add(tx)
+                                duplicateIndex.add(tx)
                                 adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
                                 // A CC Payment SMS (e.g. "PAYMENT OF Rs.X RECEIVED...") reports the exact
                                 // resulting available limit — apply it directly instead of relying solely on
@@ -3190,12 +3253,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     }
                                 }
                                 newImportedFingerprints.add("${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}")
-                                projectedTransactions.add(tx)
                                 // Track import details for notification
-                                val matchedKey = allPatterns.firstOrNull { p ->
-                                    runCatching { Regex(p, RegexOption.IGNORE_CASE).containsMatchIn(body) }
-                                        .getOrDefault(body.lowercase().contains(p))
-                                }
+                                val matchedKey = compiledAllPatterns.firstOrNull { (pattern, regex) ->
+                                    regex?.containsMatchIn(body) ?: body.lowercase().contains(pattern)
+                                }?.first
                                 importDetails.add("[${matchedKey ?: "?"}] ${parsed.title} ₹${String.format("%.2f", parsed.amount)}")
                                 matchedCount++
                             }
@@ -3205,7 +3266,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 val pfAcc = repository.getAccountByRef(parsed.accountRef ?: "")
                                     ?: allAccounts.value.find { it.name == walletName }
                                 if (pfAcc != null) {
-                                    if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, body, sender, projectedTransactions)) {
+                                    repository.insertTransactions(pendingDatabaseInserts)
+                                    pendingDatabaseInserts.clear()
+                                    if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, body, sender)) {
                                         newImportedFingerprints.add("Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}")
                                     }
                                 }
@@ -3213,6 +3276,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         }
                     }
                     cursor.close()
+                    repository.insertTransactions(pendingDatabaseInserts)
                 }
 
                 if (newImportedFingerprints.isNotEmpty()) {
@@ -3302,10 +3366,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             // timestamp — it no longer wipes the account's entire snapshot history
                             // (previously via deleteAllBalanceSyncForAccount), which was corrupting every
                             // past period's running balance the next time it was viewed.
-                            val projected = mutableListOf<TransactionEntry>()
                             val syncTs = System.currentTimeMillis()
                             if (createBalanceAdjustIfNeeded(
-                                limitAcc, snapshot, syncTs, smsBody, sender, projected,
+                                limitAcc, snapshot, syncTs, smsBody, sender,
                                 extraNoteTags = com.example.utils.ccSnapshotTags(creditLimit, availLimit),
                                 notificationOverride = "CC Limits Updated" to
                                     "${limitAcc.name}: Credit Limit \u20b9${"%.2f".format(prevCreditLimit)} \u2192 \u20b9${"%.2f".format(creditLimit)}, " +
@@ -3317,11 +3380,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         _toastMessage.emit("CC limits updated for ${limitAcc.name}: Available ₹${String.format("%.2f", availLimit)}")
                     } else if (enableBalanceSync.value && parsed.availableBalance != null) {
                         // Regular bank balance SMS: create Balance Sync when Bal Sync is ON
-                        val projected = mutableListOf<TransactionEntry>()
                         // CC accounts report available credit; convert to snapshot format (avail - limit)
                         val snapshotBal = if (limitAcc.type == "CREDIT_CARD" && limitAcc.creditLimit > 0)
                             parsed.availableBalance - limitAcc.creditLimit else parsed.availableBalance
-                        if (createBalanceAdjustIfNeeded(limitAcc, snapshotBal, targetTime, smsBody, sender, projected)) {
+                        if (createBalanceAdjustIfNeeded(limitAcc, snapshotBal, targetTime, smsBody, sender)) {
                             newFingerprints += "Balance Sync|$snapshotBal|BALANCE_UPDATE|$targetTime"
                         }
                         parsed.availableLimit?.let { repository.updateAccountAvailableLimit(limitAcc.id, it) }
@@ -3375,8 +3437,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     val pfAcc = repository.getAccountByRef(parsed.accountRef ?: "")
                         ?: allAccounts.value.find { it.name == walletName }
                     if (pfAcc != null) {
-                        val projected = mutableListOf<TransactionEntry>()
-                        if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, smsBody, sender, projected)) {
+                        if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, smsBody, sender)) {
                             newFingerprints += "Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}"
                         }
                     }
@@ -3414,8 +3475,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val pfAcc = repository.getAccountByRef(parsed.accountRef ?: "")
                     ?: allAccounts.value.find { it.name == walletName }
                 if (pfAcc != null) {
-                    val projected = mutableListOf<TransactionEntry>()
-                    if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, smsBody, sender, projected)) {
+                    if (createBalanceAdjustIfNeeded(pfAcc, parsed.availableBalance!!, targetTime + 1, smsBody, sender)) {
                         newFingerprints += "Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}"
                     }
                 }
@@ -3429,8 +3489,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     ?: allAccounts.value.find { it.name == walletName }
                 if (balAcc != null && balAcc.type != "CREDIT_CARD") {
                     val bsTs = targetTime + 1L
-                    val projected = mutableListOf<TransactionEntry>()
-                    if (createBalanceAdjustIfNeeded(balAcc, parsed.availableBalance!!, bsTs, smsBody, sender, projected)) {
+                    if (createBalanceAdjustIfNeeded(balAcc, parsed.availableBalance!!, bsTs, smsBody, sender)) {
                         newFingerprints += "Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|$bsTs"
                     }
                 }
@@ -3456,58 +3515,58 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-                val sb = StringBuilder()
-
-                // ── ACCOUNTS section ─────────────────────────────
-                sb.appendLine("## ACCOUNTS")
-                sb.appendLine("Name,Type,LastFour,CreditLimit,Balance")
-                for (acc in allAccounts.value) {
-                    val name = acc.name.replace(",", ";")
-                    sb.appendLine("${name},${acc.type},${acc.lastFour ?: ""},${acc.creditLimit},${acc.balance}")
-                }
-                sb.appendLine()
-
-                // ── TRANSACTIONS section ──────────────────────────
-                sb.appendLine("## TRANSACTIONS")
-                sb.appendLine("Date,Title,Amount,Category,Type,Account,Note")
-                for (tx in allTransactions.value) {
-                    val date = dateFormat.format(Date(tx.timestamp))
-                    val title = tx.title.replace(",", ";").replace("\"", "")
-                    val accountName = tx.getAccountName().replace(",", ";")
-                    // Preserve the full note so [To: dest] on transfers is not lost on restore
-                    val note = (tx.note ?: "").replace(",", ";").replace("\"", "").replace("\n", " | ")
-                    sb.appendLine("${date},${title},${tx.amount},${tx.category},${tx.type},${accountName},${note}")
-                }
-                sb.appendLine()
-
-                // ── BUDGETS section ───────────────────────────────
-                sb.appendLine("## BUDGETS")
-                sb.appendLine("Category,AmountLimit,MonthYear")
                 val budgets = repository.getAllBudgetsOnce()
-                for (b in budgets) {
-                    val cat = b.category.replace(",", ";")
-                    sb.appendLine("${cat},${b.amountLimit},${b.monthYear}")
-                }
-                sb.appendLine()
+                val accounts = allAccounts.value
+                val transactions = allTransactions.value
+                val customCategories = allCustomCategories.value
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: throw java.io.IOException("Could not open backup destination")
+                output.bufferedWriter(Charsets.UTF_8).use { writer ->
+                    fun line(value: String) {
+                        writer.append(value).append('\n')
+                    }
 
-                // ── CUSTOM CATEGORIES section ─────────────────────
-                sb.appendLine("## CUSTOM_CATEGORIES")
-                sb.appendLine("Name,IconName,ColorHex")
-                for (cc in allCustomCategories.value) {
-                    val name = cc.name.replace(",", ";")
-                    val icon = cc.iconName.replace(",", ";")
-                    sb.appendLine("${name},${icon},${cc.colorHex}")
-                }
+                    line("## ACCOUNTS")
+                    line("Name,Type,LastFour,CreditLimit,Balance")
+                    for (account in accounts) {
+                        val name = account.name.replace(",", ";")
+                        line("${name},${account.type},${account.lastFour ?: ""},${account.creditLimit},${account.balance}")
+                    }
+                    line("")
 
-                context.contentResolver.openOutputStream(uri)?.use { stream ->
-                    stream.write(sb.toString().toByteArray(Charsets.UTF_8))
+                    line("## TRANSACTIONS")
+                    line("Date,Title,Amount,Category,Type,Account,Note")
+                    for (transaction in transactions) {
+                        val date = dateFormat.format(Date(transaction.timestamp))
+                        val title = transaction.title.replace(",", ";").replace("\"", "")
+                        val accountName = transaction.getAccountName().replace(",", ";")
+                        val note = (transaction.note ?: "").replace(",", ";").replace("\"", "").replace("\n", " | ")
+                        line("$date,$title,${transaction.amount},${transaction.category},${transaction.type},$accountName,$note")
+                    }
+                    line("")
+
+                    line("## BUDGETS")
+                    line("Category,AmountLimit,MonthYear")
+                    for (budget in budgets) {
+                        val category = budget.category.replace(",", ";")
+                        line("$category,${budget.amountLimit},${budget.monthYear}")
+                    }
+                    line("")
+
+                    line("## CUSTOM_CATEGORIES")
+                    line("Name,IconName,ColorHex")
+                    for (category in customCategories) {
+                        val name = category.name.replace(",", ";")
+                        val icon = category.iconName.replace(",", ";")
+                        line("$name,$icon,${category.colorHex}")
+                    }
                 }
-                val txCount = allTransactions.value.size
+                val txCount = transactions.size
                 val budgetCount = budgets.size
-                val customCatCount = allCustomCategories.value.size
-                _toastMessage.emit("Backup saved — ${allAccounts.value.size} accounts, $txCount transactions, $budgetCount budgets, $customCatCount custom categories.")
+                val customCatCount = customCategories.size
+                _toastMessage.emit("Backup saved — ${accounts.size} accounts, $txCount transactions, $budgetCount budgets, $customCatCount custom categories.")
                 val fileName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "backup.csv"
-                addNotification("Manual Backup (CSV)", "Exported: $fileName\n${allAccounts.value.size} accounts, $txCount transactions, $budgetCount budgets.")
+                addNotification("Manual Backup (CSV)", "Exported: $fileName\n${accounts.size} accounts, $txCount transactions, $budgetCount budgets.")
             } catch (e: Exception) {
                 Log.e(TAG, "Export backup failed: ${e.message}", e)
                 _toastMessage.emit("Export failed: ${e.message}")
@@ -3524,7 +3583,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (content.trimStart().startsWith("{")) {
                     restoreFromJsonContent(content) { _, _ -> }
                 } else {
-                    restoreFromCsvLines(content.lines()) { _, _ -> }
+                    restoreFromCsvLines(content.lineSequence()) { _, _ -> }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Restore backup failed: ${e.message}", e)
@@ -3554,13 +3613,17 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             var txRestored = 0
             var budgetsRestored = 0
             var customCatsRestored = 0
+            val accountsToRestore = mutableListOf<Account>()
+            val transactionsToRestore = mutableListOf<TransactionEntry>()
+            val budgetsToRestore = mutableListOf<BudgetEntry>()
+            val categoriesToRestore = mutableListOf<CustomCategory>()
 
             val accArray = payload.optJSONArray("accounts") ?: JSONArray()
             for (i in 0 until accArray.length()) {
                 val obj = accArray.getJSONObject(i)
                 val name = obj.getString("name")
-                if (name !in existingAccountNames) {
-                    repository.insertAccount(Account(
+                if (existingAccountNames.add(name)) {
+                    accountsToRestore.add(Account(
                         name = name,
                         type = obj.getString("type"),
                         lastFour = if (obj.isNull("lastFour")) null else obj.optString("lastFour").ifBlank { null },
@@ -3581,8 +3644,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val type = obj.getString("type")
                 val ts = obj.getLong("timestamp")
                 val fp = "$title|$amount|$type|$ts"
-                if (fp !in existingTxFingerprints) {
-                    repository.insertTransaction(TransactionEntry(
+                if (existingTxFingerprints.add(fp)) {
+                    transactionsToRestore.add(TransactionEntry(
                         title = title, amount = amount, category = obj.getString("category"),
                         type = type, timestamp = ts,
                         note     = if (obj.isNull("note"))      null else obj.optString("note").ifBlank { null },
@@ -3597,8 +3660,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             for (i in 0 until budgetArray.length()) {
                 val obj = budgetArray.getJSONObject(i)
                 val key = "${obj.getString("category")}|${obj.getString("monthYear")}"
-                if (key !in existingBudgetKeys) {
-                    repository.insertBudget(BudgetEntry(id = 0,
+                if (existingBudgetKeys.add(key)) {
+                    budgetsToRestore.add(BudgetEntry(id = 0,
                         category = obj.getString("category"),
                         amountLimit = obj.getDouble("amountLimit"),
                         monthYear = obj.getString("monthYear")
@@ -3611,13 +3674,20 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             for (i in 0 until ccArray.length()) {
                 val obj = ccArray.getJSONObject(i)
                 val name = obj.getString("name")
-                if (name !in existingCatNames) {
-                    repository.insertCustomCategory(CustomCategory(id = 0,
+                if (existingCatNames.add(name)) {
+                    categoriesToRestore.add(CustomCategory(id = 0,
                         name = name, iconName = obj.getString("iconName"), colorHex = obj.getString("colorHex")
                     ))
                     customCatsRestored++
                 }
             }
+
+            repository.insertRestoreBatch(
+                accountsToRestore,
+                transactionsToRestore,
+                budgetsToRestore,
+                categoriesToRestore
+            )
 
             // Restore merchant → category rules (merge: add rules not already present — one per
             // pattern AND type, since a pattern may have both an expense and an income rule)
@@ -3666,7 +3736,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun restoreFromCsvLines(lines: List<String>, onComplete: (Boolean, String?) -> Unit) {
+    private suspend fun restoreFromCsvLines(lines: Sequence<String>, onComplete: (Boolean, String?) -> Unit) {
         try {
             DemoData.clearIfActive(getApplication(), db.financeDao())   // restored data replaces the samples
             val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
@@ -3675,6 +3745,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             var txRestored = 0
             var budgetsRestored = 0
             var customCatsRestored = 0
+            val accountsToRestore = mutableListOf<Account>()
+            val transactionsToRestore = mutableListOf<TransactionEntry>()
+            val budgetsToRestore = mutableListOf<BudgetEntry>()
+            val categoriesToRestore = mutableListOf<CustomCategory>()
 
             // Load existing fingerprints for dedup — no destructive clear
             val existingTxFingerprints = repository.getAllTransactionsOnce()
@@ -3693,8 +3767,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         val cols = trimmed.split(",")
                         if (cols.size >= 5) {
                             val name = cols[0].trim()
-                            if (name !in existingAccountNames) {
-                                repository.insertAccount(Account(
+                            if (existingAccountNames.add(name)) {
+                                accountsToRestore.add(Account(
                                     name = name, type = cols[1].trim(),
                                     lastFour = cols[2].trim().ifBlank { null },
                                     creditLimit = cols[3].trim().toDoubleOrNull() ?: 0.0,
@@ -3712,9 +3786,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             val amount = parts[2].trim().toDoubleOrNull() ?: 0.0
                             val type = parts[4].trim()
                             val fp = "$title|$amount|$type|$ts"
-                            if (fp !in existingTxFingerprints) {
+                            if (existingTxFingerprints.add(fp)) {
                                 val note = if (parts.size >= 7 && parts[6].trim().isNotBlank()) parts[6].trim() else "[Acc: ${parts[5].trim()}]"
-                                repository.insertTransaction(TransactionEntry(
+                                transactionsToRestore.add(TransactionEntry(
                                     title = title, amount = amount,
                                     category = parts[3].trim(), type = type, timestamp = ts, note = note
                                 ))
@@ -3726,8 +3800,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         val parts = trimmed.split(",", limit = 3)
                         if (parts.size == 3) {
                             val key = "${parts[0].trim()}|${parts[2].trim()}"
-                            if (key !in existingBudgetKeys) {
-                                repository.insertBudget(BudgetEntry(id = 0, category = parts[0].trim(),
+                            if (existingBudgetKeys.add(key)) {
+                                budgetsToRestore.add(BudgetEntry(id = 0, category = parts[0].trim(),
                                     amountLimit = parts[1].trim().toDoubleOrNull() ?: 0.0, monthYear = parts[2].trim()))
                                 budgetsRestored++
                             }
@@ -3737,8 +3811,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         val parts = trimmed.split(",", limit = 3)
                         if (parts.size == 3) {
                             val name = parts[0].trim()
-                            if (name !in existingCatNames) {
-                                repository.insertCustomCategory(CustomCategory(id = 0, name = name,
+                            if (existingCatNames.add(name)) {
+                                categoriesToRestore.add(CustomCategory(id = 0, name = name,
                                     iconName = parts[1].trim(), colorHex = parts[2].trim()))
                                 customCatsRestored++
                             }
@@ -3746,6 +3820,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
+            repository.insertRestoreBatch(
+                accountsToRestore,
+                transactionsToRestore,
+                budgetsToRestore,
+                categoriesToRestore
+            )
             _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
             addNotification("Backup Restored", "Merged +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
             playScanCompleteSound()

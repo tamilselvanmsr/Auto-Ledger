@@ -13,6 +13,25 @@ class FinanceRepository(private val financeDao: FinanceDao) {
         financeDao.insertTransaction(transaction)
     }
 
+    suspend fun insertTransactions(transactions: List<TransactionEntry>) {
+        if (transactions.isNotEmpty()) financeDao.insertTransactions(transactions)
+    }
+
+    suspend fun insertRestoreBatch(
+        accounts: List<Account>,
+        transactions: List<TransactionEntry>,
+        budgets: List<BudgetEntry>,
+        customCategories: List<CustomCategory>
+    ) {
+        financeDao.insertRestoreBatch(accounts, transactions, budgets, customCategories)
+    }
+
+    suspend fun getTransactionsForAccountBefore(accountName: String, timestamp: Long): List<TransactionEntry> =
+        financeDao.getTransactionsForAccountBefore(accountName, timestamp)
+
+    suspend fun getTransactionsForAccountAfter(accountName: String, timestamp: Long): List<TransactionEntry> =
+        financeDao.getTransactionsForAccountAfter(accountName, timestamp)
+
     suspend fun countPotentialDuplicates(amount: Double, type: String, timestamp: Long): Int {
         return financeDao.countPotentialDuplicates(amount, type, timestamp)
     }

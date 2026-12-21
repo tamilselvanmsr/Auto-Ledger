@@ -7,15 +7,15 @@ import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import androidx.compose.ui.graphics.toArgb
 import com.example.amountDecimalFormat
-import com.example.computeWalletBalances
 import com.example.data.CategoryResolver
 import com.example.data.Account
 import com.example.data.CustomCategory
 import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
+import com.example.utils.computeWalletBalanceTimeline
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.text.SimpleDateFormat
-import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
@@ -59,6 +59,21 @@ object PdfExporter {
         upcoming: List<RecurringTransaction> = emptyList(),
         upcomingDone: List<UpcomingDoneEntry> = emptyList()
     ): ByteArray {
+        val output = ByteArrayOutputStream()
+        exportToPdf(output, transactions, accounts, customCategories, decimals, indianFormat, upcoming, upcomingDone)
+        return output.toByteArray()
+    }
+
+    fun exportToPdf(
+        output: OutputStream,
+        transactions: List<TransactionEntry>,
+        accounts: List<Account>,
+        customCategories: List<CustomCategory>,
+        decimals: Int = 2,
+        indianFormat: Boolean = false,
+        upcoming: List<RecurringTransaction> = emptyList(),
+        upcomingDone: List<UpcomingDoneEntry> = emptyList()
+    ) {
         amtFormat = amountDecimalFormat(decimals, indianFormat)
         // ─── Build monthly data ──────────────────────────────────────────────
         val monthFormat = SimpleDateFormat("yyyy-MM", Locale.getDefault())
@@ -70,6 +85,11 @@ object PdfExporter {
             .filter { it.type == "INCOME" || it.type == "EXPENSE" }
             .groupBy { monthFormat.format(Date(it.timestamp)) }
             .toSortedMap()
+        val allMonthKeys = transactions
+            .map { monthFormat.format(Date(it.timestamp)) }
+            .distinct()
+            .sorted()
+        val balanceTimeline = computeWalletBalanceTimeline(accounts, transactions, allMonthKeys)
 
         val allTx = transactions.filter { it.type == "INCOME" || it.type == "EXPENSE" }
         val grandInc = allTx.filter { it.type == "INCOME" }.sumOf { it.amount }
@@ -81,26 +101,13 @@ object PdfExporter {
         // syncs, and TRANSFERs), not just a running sum of this period's income minus expense.
         // The latter silently diverges from reality whenever a manual balance sync/adjustment
         // ever touched an account, since none of that is captured by INCOME/EXPENSE rows.
-        fun monthBounds(monthKey: String): Pair<Long, Long> {
-            val (y, m) = monthKey.split("-").map { it.toInt() }
-            val cal = Calendar.getInstance()
-            cal.clear()
-            cal.set(y, m - 1, 1, 0, 0, 0)
-            val start = cal.timeInMillis
-            cal.add(Calendar.MONTH, 1)
-            cal.add(Calendar.MILLISECOND, -1)
-            return start to cal.timeInMillis
-        }
-        fun netWalletBalanceAt(cutoff: Long): Double =
-            computeWalletBalances(transactions.filter { it.timestamp <= cutoff }, accounts, carryOverPreviousAmount = true, consolidate = false)
-                .values.sum()
         monthlyGroups.forEach { (month, monthTx) ->
             val inc = monthTx.filter { it.type == "INCOME" }.sumOf { it.amount }
             val exp = monthTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
             val net = inc - exp
-            val (monthStart, monthEnd) = monthBounds(month)
-            val opening = netWalletBalanceAt(monthStart - 1)
-            val closing = netWalletBalanceAt(monthEnd)
+            val monthBalance = balanceTimeline.monthlyBalances[month].orEmpty().values
+            val opening = monthBalance.sumOf { it.opening }
+            val closing = monthBalance.sumOf { it.closing }
             val expTx = monthTx.filter { it.type == "EXPENSE" }
             val totExp = expTx.sumOf { it.amount }
             val breakdown = expTx.groupBy { it.category }.map { (cat, entries) ->
@@ -202,33 +209,17 @@ object PdfExporter {
         // ─── ACCOUNT BALANCES TABLE ───────────────────────────────────────────
         if (accounts.isNotEmpty()) {
             // Compute actual balances (same logic as computeWalletBalances)
-            val latestSnap = mutableMapOf<String, Pair<Long, Double>>()
+            val computedBal = balanceTimeline.endingBalances
+            val accountActivity = mutableMapOf<String, Pair<Double, Double>>()
             for (tx in transactions) {
-                if (tx.type != "BALANCE_UPDATE") continue
-                val name = tx.getAccountName()
-                val prev = latestSnap[name]
-                if (prev == null || tx.timestamp > prev.first) latestSnap[name] = tx.timestamp to tx.amount
-            }
-            val computedBal: Map<String, Double> = accounts.associate { acc ->
-                val snap = latestSnap[acc.name]
-                var bal = snap?.second ?: acc.balance
-                for (tx in transactions) {
-                    if (tx.type == "DUPLICATE" || tx.type == "BALANCE_UPDATE") continue
-                    if (snap != null && tx.timestamp <= snap.first) continue
-                    when {
-                        tx.type == "INCOME"   && tx.getAccountName() == acc.name -> bal += tx.amount
-                        tx.type == "EXPENSE"  && tx.getAccountName() == acc.name -> bal -= tx.amount
-                        tx.type == "TRANSFER" && tx.getAccountName() == acc.name -> bal -= tx.amount
-                        tx.type == "TRANSFER" && run {
-                            val n = tx.note ?: ""; val s = n.indexOf("[To: "); val e = if (s >= 0) n.indexOf("]", s + 5) else -1
-                            if (s >= 0 && e > s) n.substring(s + 5, e) else null
-                        } == acc.name -> {
-                            val ds = latestSnap[acc.name]
-                            if (ds == null || tx.timestamp > ds.first) bal += tx.amount
-                        }
-                    }
+                if (tx.type != "INCOME" && tx.type != "EXPENSE") continue
+                val accountName = tx.getAccountName()
+                val previous = accountActivity[accountName] ?: (0.0 to 0.0)
+                accountActivity[accountName] = if (tx.type == "INCOME") {
+                    previous.first + tx.amount to previous.second
+                } else {
+                    previous.first to previous.second + tx.amount
                 }
-                acc.name to bal
             }
 
             ensureSpace(20f + accounts.size * 18f)
@@ -248,10 +239,7 @@ object PdfExporter {
                 ensureSpace(16f)
                 val bal = computedBal[acc.name] ?: acc.balance
                 val balColor = if (bal >= 0) C_INC else C_EXP
-                val activity = transactions
-                    .filter { it.getAccountName() == acc.name }
-                val inc = activity.filter { it.type == "INCOME" }.sumOf { it.amount }
-                val exp = activity.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+                val (inc, exp) = accountActivity[acc.name] ?: (0.0 to 0.0)
                 val typeLabel = when (acc.type) {
                     "BANK" -> "Bank"; "CREDIT_CARD" -> "Credit Card"; "DEBIT_CARD" -> "Debit Card"
                     "CASH" -> "Cash"; "WALLET" -> "Wallet"; else -> acc.type
@@ -431,10 +419,8 @@ object PdfExporter {
         drawPageFooter(cv, pageNum)
         doc.finishPage(page)
 
-        val out = ByteArrayOutputStream()
-        doc.writeTo(out)
+        doc.writeTo(output)
         doc.close()
-        return out.toByteArray()
     }
 
     // ─── Drawing helpers ──────────────────────────────────────────────────────

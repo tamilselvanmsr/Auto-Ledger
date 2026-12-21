@@ -18,9 +18,9 @@ import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
 import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -197,22 +197,23 @@ class SmsReceiver : BroadcastReceiver() {
 
                         // --- Regular expense / income transaction ---
                         val walletName = ensureAccountExists(context, dao, parsed.accountRef, sender, body) ?: return@launch
-                        val potentialDuplicates = dao.getPotentialDuplicates(parsed.amount, parsed.type, targetTime)
                         val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-
-                        val allTransactions = dao.getAllTransactions().first()
-                        val isDuplicate = allTransactions.any { existing ->
-                            isDuplicateImportedTransaction(
-                                existing = existing,
-                                incomingSmsBody = body,
-                                incomingTitle = parsed.title,
-                                incomingAmount = parsed.amount,
-                                incomingType = parsed.type,
-                                incomingTimestamp = targetTime,
-                                incomingReference = incomingRef,
-                                incomingAccountName = walletName
-                            )
-                        } || potentialDuplicates.any { existing ->
+                        val duplicateCandidates = (
+                            dao.getTransactionsWithSmsBody(body) +
+                                dao.getTransactionsForAmountAndType(
+                                    parsed.amount,
+                                    parsed.type,
+                                    targetTime - 24 * 60 * 60 * 1000L,
+                                    targetTime + 24 * 60 * 60 * 1000L
+                                ) +
+                                dao.getTransactionsForAmountAndType(
+                                    parsed.amount,
+                                    "TRANSFER",
+                                    targetTime - 4 * 60 * 60 * 1000L,
+                                    targetTime + 4 * 60 * 60 * 1000L
+                                )
+                        ).distinctBy { it.id }
+                        val isDuplicate = duplicateCandidates.any { existing ->
                             isDuplicateImportedTransaction(
                                 existing = existing,
                                 incomingSmsBody = body,
@@ -242,7 +243,12 @@ class SmsReceiver : BroadcastReceiver() {
                             // Transfer pair detection: if a recent SMS with the same UPI ref no
                             // already exists with the opposite type, merge both into one TRANSFER.
                             val transferCounterpart = if (incomingRef != null && parsed.type in listOf("EXPENSE", "INCOME")) {
-                                allTransactions.firstOrNull { existing ->
+                                dao.getTransactionsForAmountAndType(
+                                    parsed.amount,
+                                    if (parsed.type == "EXPENSE") "INCOME" else "EXPENSE",
+                                    targetTime - 4 * 60 * 60 * 1000L,
+                                    targetTime + 4 * 60 * 60 * 1000L
+                                ).firstOrNull { existing ->
                                     val existRef = com.example.utils.SmsParser.getReferenceNumber(existing.smsBody)
                                     existRef != null && existRef == incomingRef &&
                                     existing.amount == parsed.amount &&
@@ -362,9 +368,9 @@ class SmsReceiver : BroadcastReceiver() {
      *  same correct delta (and matching "Create missing entry" prompt) as a manual Scan Inbox. */
     private suspend fun computeExpectedBalanceBeforeSync(dao: com.example.data.FinanceDao, account: Account, prevSnap: Double?, beforeTimestamp: Long): Double? {
         if (prevSnap == null) return null
-        val txs = dao.getAllTransactions().first()
+        val txs = dao.getTransactionsForAccountBefore(account.name, beforeTimestamp)
         return com.example.computeWalletBalances(
-            txs.filter { it.timestamp < beforeTimestamp },
+            txs,
             listOf(account), true, false
         )[account.name] ?: prevSnap
     }

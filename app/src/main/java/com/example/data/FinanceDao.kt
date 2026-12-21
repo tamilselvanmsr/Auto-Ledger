@@ -12,6 +12,9 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransaction(transaction: TransactionEntry)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransactions(transactions: List<TransactionEntry>)
+
     /** [insertTransaction] that returns the new row id (used to remember the sample records). */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertTransactionReturningId(transaction: TransactionEntry): Long
@@ -39,6 +42,35 @@ interface FinanceDao {
 
     @Query("SELECT * FROM transactions WHERE amount = :amount AND type = :type AND ABS(timestamp - :timestamp) < 300000")
     suspend fun getPotentialDuplicates(amount: Double, type: String, timestamp: Long): List<TransactionEntry>
+
+    @Query("SELECT * FROM transactions WHERE smsBody = :smsBody")
+    suspend fun getTransactionsWithSmsBody(smsBody: String): List<TransactionEntry>
+
+    @Query("SELECT * FROM transactions WHERE amount = :amount AND type = :type AND timestamp BETWEEN :startTime AND :endTime")
+    suspend fun getTransactionsForAmountAndType(
+        amount: Double,
+        type: String,
+        startTime: Long,
+        endTime: Long
+    ): List<TransactionEntry>
+
+    @Query(
+        "SELECT * FROM transactions WHERE timestamp < :beforeTimestamp AND " +
+            "(instr(note, '[Acc: ' || :accountName || ']') > 0 OR instr(note, '[To: ' || :accountName || ']') > 0)"
+    )
+    suspend fun getTransactionsForAccountBefore(
+        accountName: String,
+        beforeTimestamp: Long
+    ): List<TransactionEntry>
+
+    @Query(
+        "SELECT * FROM transactions WHERE timestamp > :afterTimestamp AND " +
+            "(instr(note, '[Acc: ' || :accountName || ']') > 0 OR instr(note, '[To: ' || :accountName || ']') > 0)"
+    )
+    suspend fun getTransactionsForAccountAfter(
+        accountName: String,
+        afterTimestamp: Long
+    ): List<TransactionEntry>
 
     @Query("SELECT COUNT(*) FROM transactions WHERE type = 'BALANCE_UPDATE' AND title = 'Balance Sync' AND note LIKE '%[Acc: ' || :accountName || ']%' AND ABS(timestamp - :timestamp) < 1000")
     suspend fun countExactBalanceUpdates(accountName: String, timestamp: Long): Int
@@ -76,6 +108,9 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBudget(budget: BudgetEntry)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBudgets(budgets: List<BudgetEntry>)
+
     /** [insertBudget] that returns the new row id (used to remember the sample budgets). */
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertBudgetReturningId(budget: BudgetEntry): Long
@@ -98,6 +133,9 @@ interface FinanceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCustomCategory(category: CustomCategory)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCustomCategories(categories: List<CustomCategory>)
 
     // COLLATE NOCASE prevents duplicate rows when the same category name is looked up
     // with different capitalisation (e.g. "GROCERIES" vs "Groceries").
@@ -148,6 +186,22 @@ interface FinanceDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAccount(account: Account)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAccounts(accounts: List<Account>)
+
+    @Transaction
+    suspend fun insertRestoreBatch(
+        accounts: List<Account>,
+        transactions: List<TransactionEntry>,
+        budgets: List<BudgetEntry>,
+        customCategories: List<CustomCategory>
+    ) {
+        if (accounts.isNotEmpty()) insertAccounts(accounts)
+        if (transactions.isNotEmpty()) insertTransactions(transactions)
+        if (budgets.isNotEmpty()) insertBudgets(budgets)
+        if (customCategories.isNotEmpty()) insertCustomCategories(customCategories)
+    }
 
     @Update
     suspend fun updateAccount(account: Account)

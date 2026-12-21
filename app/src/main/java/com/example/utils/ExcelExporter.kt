@@ -1,12 +1,13 @@
 package com.example.utils
 
-import com.example.computeWalletBalances
 import com.example.data.Account
 import com.example.data.CustomCategory
 import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
 import com.example.data.CategoryResolver
+import com.example.utils.computeWalletBalanceTimeline
 import java.io.ByteArrayOutputStream
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -34,6 +35,12 @@ private data class MonthlyExportSection(
     val transactions: List<TransactionEntry>,
     val breakdown: List<MonthlyCategoryBreakdown>,
     val incomeBreakdown: List<MonthlyCategoryBreakdown>
+)
+
+private data class MonthlyExportData(
+    val sections: List<MonthlyExportSection>,
+    val accountMonthlyBalances: Map<String, List<AccountMonthBalance>>,
+    val endingBalances: Map<String, Double>
 )
 
 private data class AccountMonthBalance(val monthKey: String, val opening: Double, val closing: Double)
@@ -167,45 +174,37 @@ object ExcelExporter {
         upcoming: List<RecurringTransaction> = emptyList(),
         upcomingDone: List<UpcomingDoneEntry> = emptyList()
     ): ByteArray {
-        val sections = buildMonthlySections(transactions, accounts, customCategories)
+        val output = ByteArrayOutputStream()
+        exportToExcel(output, transactions, accounts, customCategories, decimals, indianFormat, upcoming, upcomingDone)
+        return output.toByteArray()
+    }
+
+    fun exportToExcel(
+        output: OutputStream,
+        transactions: List<TransactionEntry>,
+        accounts: List<Account>,
+        customCategories: List<CustomCategory>,
+        decimals: Int = 2,
+        indianFormat: Boolean = false,
+        upcoming: List<RecurringTransaction> = emptyList(),
+        upcomingDone: List<UpcomingDoneEntry> = emptyList()
+    ) {
+        val monthlyExport = buildMonthlySections(transactions, accounts, customCategories)
+        val sections = monthlyExport.sections
         val generatedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
 
-        // ── Compute actual account balances (mirrors computeWalletBalances logic) ──
-        val latestSnap = mutableMapOf<String, Pair<Long, Double>>()
+        val computedBalances = monthlyExport.endingBalances
+        val accountActivity = mutableMapOf<String, Pair<Double, Double>>()
         for (tx in transactions) {
-            if (tx.type != "BALANCE_UPDATE") continue
-            val name = tx.getAccountName()
-            val prev = latestSnap[name]
-            if (prev == null || tx.timestamp > prev.first) latestSnap[name] = tx.timestamp to tx.amount
-        }
-        val computedBalances: Map<String, Double> = accounts.associate { acc ->
-            val snap = latestSnap[acc.name]
-            var bal = snap?.second ?: acc.balance
-            for (tx in transactions) {
-                if (tx.type == "DUPLICATE" || tx.type == "BALANCE_UPDATE") continue
-                if (snap != null && tx.timestamp <= snap.first) continue
-                when {
-                    tx.type == "INCOME" && tx.getAccountName() == acc.name -> bal += tx.amount
-                    tx.type == "EXPENSE" && tx.getAccountName() == acc.name -> bal -= tx.amount
-                    tx.type == "TRANSFER" && tx.getAccountName() == acc.name -> bal -= tx.amount
-                    tx.type == "TRANSFER" && run {
-                        val n = tx.note ?: ""; val s = n.indexOf("[To: "); val e = if (s >= 0) n.indexOf("]", s + 5) else -1
-                        if (s >= 0 && e > s) n.substring(s + 5, e) else null
-                    } == acc.name -> {
-                        val destSnap = latestSnap[acc.name]
-                        if (destSnap == null || tx.timestamp > destSnap.first) bal += tx.amount
-                    }
-                }
+            if (tx.type != "INCOME" && tx.type != "EXPENSE") continue
+            val accountName = tx.getAccountName()
+            val previous = accountActivity[accountName] ?: (0.0 to 0.0)
+            accountActivity[accountName] = if (tx.type == "INCOME") {
+                previous.first + tx.amount to previous.second
+            } else {
+                previous.first to previous.second + tx.amount
             }
-            acc.name to bal
         }
-        val accountActivity: Map<String, Pair<Double, Double>> = transactions
-            .filter { it.type == "INCOME" || it.type == "EXPENSE" }
-            .groupBy { it.getAccountName() }
-            .mapValues { (_, txList) ->
-                txList.filter { it.type == "INCOME" }.sumOf { it.amount } to
-                    txList.filter { it.type == "EXPENSE" }.sumOf { it.amount }
-            }
 
         // ── Chronological per-account replay: computes the delta each Balance Sync actually
         // represents (reported value − running balance right before it), so a Sync row shows a
@@ -240,8 +239,7 @@ object ExcelExporter {
         }
 
         // ── Per-account month-by-month opening/closing balance, for the Account Summary sheet.
-        val allMonthKeys = sections.map { it.monthKey }.sorted()
-        val accountMonthlyBalances: Map<String, List<AccountMonthBalance>> = computeAccountMonthlyBalances(accounts, transactions, allMonthKeys)
+        val accountMonthlyBalances = monthlyExport.accountMonthlyBalances
 
         val styles = StyleSheetBuilder()
         // Raw quote characters here — escapeXml() in StyleSheetBuilder.toXml() escapes them to
@@ -665,14 +663,13 @@ object ExcelExporter {
 
         sheets += listsSheet
 
-        return writeXlsx(sheets, styles)
+        writeXlsx(sheets, styles, output)
     }
 
     // ─── XLSX (OOXML zip) assembly ────────────────────────────────────────────
 
-    private fun writeXlsx(sheets: List<SheetPlan>, styles: StyleSheetBuilder): ByteArray {
-        val out = ByteArrayOutputStream()
-        ZipOutputStream(out).use { zos ->
+    private fun writeXlsx(sheets: List<SheetPlan>, styles: StyleSheetBuilder, output: OutputStream) {
+        ZipOutputStream(output).use { zos ->
             fun put(name: String, content: String) {
                 zos.putNextEntry(ZipEntry(name))
                 zos.write(content.toByteArray(Charsets.UTF_8))
@@ -688,7 +685,6 @@ object ExcelExporter {
                 put("xl/worksheets/sheet${i + 1}.xml", sheetXml(sheet))
             }
         }
-        return out.toByteArray()
     }
 
     private fun contentTypesXml(sheets: List<SheetPlan>): String = buildString {
@@ -774,34 +770,18 @@ object ExcelExporter {
         transactions: List<TransactionEntry>,
         accounts: List<Account>,
         customCategories: List<CustomCategory>
-    ): List<MonthlyExportSection> {
+    ): MonthlyExportData {
         val monthFormat = SimpleDateFormat("yyyy-MM", Locale.getDefault())
         val grouped = transactions.groupBy { monthFormat.format(Date(it.timestamp)) }.toSortedMap()
         val sections = mutableListOf<MonthlyExportSection>()
-        // Opening/closing are the REAL net wallet balance (same logic used everywhere else in
-        // the app — account base balances, BALANCE_UPDATE syncs, TRANSFERs), not a running sum
-        // of income minus expense, which silently drifts from reality once any sync/adjustment
-        // ever touched an account.
-        fun monthBounds(monthKey: String): Pair<Long, Long> {
-            val (y, m) = monthKey.split("-").map { it.toInt() }
-            val cal = Calendar.getInstance()
-            cal.clear()
-            cal.set(y, m - 1, 1, 0, 0, 0)
-            val start = cal.timeInMillis
-            cal.add(Calendar.MONTH, 1)
-            cal.add(Calendar.MILLISECOND, -1)
-            return start to cal.timeInMillis
-        }
-        fun netWalletBalanceAt(cutoff: Long): Double =
-            computeWalletBalances(transactions.filter { it.timestamp <= cutoff }, accounts, carryOverPreviousAmount = true, consolidate = false)
-                .values.sum()
+        val balanceTimeline = computeWalletBalanceTimeline(accounts, transactions, grouped.keys.toList())
         grouped.forEach { (monthKey, monthTx) ->
             val income = monthTx.filter { it.type == "INCOME" }.sumOf { it.amount }
             val expense = monthTx.filter { it.type == "EXPENSE" }.sumOf { it.amount }
             val net = income - expense
-            val (monthStart, monthEnd) = monthBounds(monthKey)
-            val opening = netWalletBalanceAt(monthStart - 1)
-            val closing = netWalletBalanceAt(monthEnd)
+            val monthBalance = balanceTimeline.monthlyBalances[monthKey].orEmpty().values
+            val opening = monthBalance.sumOf { it.opening }
+            val closing = monthBalance.sumOf { it.closing }
             val expTx = monthTx.filter { it.type == "EXPENSE" }
             val totExp = expTx.sumOf { it.amount }
             val breakdown = expTx.groupBy { it.category }.map { (cat, entries) ->
@@ -826,7 +806,13 @@ object ExcelExporter {
             }.sortedByDescending { it.total }
             sections += MonthlyExportSection(monthKey, opening, income, expense, net, closing, monthTx, breakdown, incomeBreakdown)
         }
-        return sections
+        val accountMonthlyBalances = accounts.associate { account ->
+            account.name to grouped.keys.map { monthKey ->
+                val balance = balanceTimeline.monthlyBalances[monthKey]?.get(account.name)
+                AccountMonthBalance(monthKey, balance?.opening ?: account.balance, balance?.closing ?: account.balance)
+            }
+        }
+        return MonthlyExportData(sections, accountMonthlyBalances, balanceTimeline.endingBalances)
     }
 
     private fun sanitizeWorksheetName(name: String): String =
@@ -840,48 +826,6 @@ object ExcelExporter {
         else -> 4
     }
 
-    /** Month-by-month opening/closing balance per account, carrying the running balance
-     * forward across months and resetting it whenever a Balance Sync snapshot occurs. */
-    private fun computeAccountMonthlyBalances(
-        accounts: List<Account>,
-        transactions: List<TransactionEntry>,
-        allMonthKeys: List<String>
-    ): Map<String, List<AccountMonthBalance>> {
-        val monthFormat = SimpleDateFormat("yyyy-MM", Locale.getDefault())
-        val result = mutableMapOf<String, List<AccountMonthBalance>>()
-        for (acc in accounts) {
-            val relevant = transactions.filter { tx ->
-                when (tx.type) {
-                    "INCOME", "EXPENSE", "BALANCE_UPDATE" -> tx.getAccountName() == acc.name
-                    "TRANSFER" -> tx.getAccountName() == acc.name || run {
-                        val n = tx.note ?: ""; val s = n.indexOf("[To: "); val e = if (s >= 0) n.indexOf("]", s + 5) else -1
-                        (if (s >= 0 && e > s) n.substring(s + 5, e) else null) == acc.name
-                    }
-                    else -> false
-                }
-            }.sortedWith(compareBy({ it.timestamp }, { if (it.type == "BALANCE_UPDATE") 1 else 0 }))
-            val grouped = relevant.groupBy { monthFormat.format(Date(it.timestamp)) }
-            var running = acc.balance
-            val monthly = mutableListOf<AccountMonthBalance>()
-            // Forward-fill every month in the workbook (not just months this account was active
-            // in) so every account has a row in each month's block on the Account Summary sheet.
-            for (monthKey in allMonthKeys) {
-                val opening = running
-                for (tx in grouped[monthKey].orEmpty()) {
-                    when {
-                        tx.type == "BALANCE_UPDATE" -> running = tx.amount
-                        tx.type == "TRANSFER" && tx.getAccountName() == acc.name -> running -= tx.amount
-                        tx.type == "TRANSFER" -> running += tx.amount // inbound (this acc is the destination)
-                        tx.type == "INCOME" -> running += tx.amount
-                        tx.type == "EXPENSE" -> running -= tx.amount
-                    }
-                }
-                monthly += AccountMonthBalance(monthKey, opening, running)
-            }
-            result[acc.name] = monthly
-        }
-        return result
-    }
 }
 
 // Top-level so SheetPlan/StyleSheetBuilder (declared outside the object) can also use them.

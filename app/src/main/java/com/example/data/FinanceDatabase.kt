@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RecurringTransaction::class,
         Account::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class FinanceDatabase : RoomDatabase() {
@@ -49,6 +49,15 @@ abstract class FinanceDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_transactions_timestamp ON transactions(timestamp)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_transactions_amount_type_timestamp ON transactions(amount, type, timestamp)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_transactions_category_timestamp ON transactions(category, timestamp)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_transactions_sms_body ON transactions(smsBody)")
+            }
+        }
+
         fun getDatabase(context: Context): FinanceDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -56,7 +65,7 @@ abstract class FinanceDatabase : RoomDatabase() {
                     FinanceDatabase::class.java,
                     "finance_database"
                 )
-                .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                .addMigrations(MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
                 INSTANCE = instance

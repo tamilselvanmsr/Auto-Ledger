@@ -2172,15 +2172,25 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
     val (periodStart, periodEnd) = getPeriodRange(activeMode, anchorTime)
 
-    val periodTransactions = txs.filter { tx ->
-        tx.timestamp in periodStart..periodEnd
+    val periodTransactions = remember(txs, periodStart, periodEnd) {
+        txs.filter { tx -> tx.timestamp in periodStart..periodEnd }
     }
 
-    val walletsBalances = if (carryOverPreviousAmount) {
-        val historicalTxs = txs.filter { it.timestamp <= periodEnd }
-        computeWalletBalances(historicalTxs, accounts, carryOverPreviousAmount = true, consolidate = consolidateAccounts)
-    } else {
-        computeWalletBalances(periodTransactions, accounts, carryOverPreviousAmount = false, consolidate = consolidateAccounts)
+    val historicalTransactions = remember(txs, periodEnd, carryOverPreviousAmount) {
+        if (carryOverPreviousAmount) txs.filter { it.timestamp <= periodEnd } else emptyList()
+    }
+    val walletsBalances = remember(
+        carryOverPreviousAmount,
+        historicalTransactions,
+        periodTransactions,
+        accounts,
+        consolidateAccounts
+    ) {
+        if (carryOverPreviousAmount) {
+            computeWalletBalances(historicalTransactions, accounts, carryOverPreviousAmount = true, consolidate = consolidateAccounts)
+        } else {
+            computeWalletBalances(periodTransactions, accounts, carryOverPreviousAmount = false, consolidate = consolidateAccounts)
+        }
     }
 
     // Accounts actually shown in Records: hides an account whose balance is effectively
@@ -2243,48 +2253,69 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     }
 
     // Filter Transactions by selected period AND selected wallet
-    val monthTransactions = periodTransactions.filter { tx ->
-        selectedWallet == "All" ||
-        tx.getAccountName(consolidateAccounts) == selectedWallet ||
-        (tx.type == "TRANSFER" && run {
-            val destRaw = tx.getTransferDestName() ?: return@run false
-            val destDisplay = if (consolidateAccounts) consolidateAccountName(destRaw) else destRaw
-            destDisplay == selectedWallet
-        })
+    val monthTransactions = remember(periodTransactions, selectedWallet, consolidateAccounts) {
+        periodTransactions.filter { tx ->
+            selectedWallet == "All" ||
+            tx.getAccountName(consolidateAccounts) == selectedWallet ||
+            (tx.type == "TRANSFER" && run {
+                val destRaw = tx.getTransferDestName() ?: return@run false
+                val destDisplay = if (consolidateAccounts) consolidateAccountName(destRaw) else destRaw
+                destDisplay == selectedWallet
+            })
+        }
     }
     // Always scope to the current period — search/filters do NOT expand across all time.
     val searchableTransactions = monthTransactions
-    val visibleTransactions = searchableTransactions.filter { tx ->
-        val textMatch = if (searchQuery.isBlank()) true else {
-            val query = searchQuery.trim()
-            val displayCategory = CategoryResolver.resolve(tx.category, customCats).displayName
-            when (searchFilter) {
-                "Title"    -> tx.title.contains(query, ignoreCase = true)
-                "Category" -> tx.category.contains(query, ignoreCase = true) || displayCategory.contains(query, ignoreCase = true)
-                "Account"  -> tx.getAccountName(consolidateAccounts).contains(query, ignoreCase = true)
-                "Type"     -> tx.type.contains(query, ignoreCase = true)
-                else       -> {
-                    val noteText = tx.note?.substringBefore(" [Acc:")?.trim().orEmpty()
-                    tx.title.contains(query, ignoreCase = true) ||
-                        tx.category.contains(query, ignoreCase = true) ||
-                        displayCategory.contains(query, ignoreCase = true) ||
-                        noteText.contains(query, ignoreCase = true) ||
-                        tx.getAccountName(consolidateAccounts).contains(query, ignoreCase = true)
+    val visibleTransactions = remember(
+        searchableTransactions,
+        searchQuery,
+        searchFilter,
+        filterTypes,
+        filterCategories,
+        filterAccounts,
+        customCats,
+        consolidateAccounts
+    ) {
+        val query = searchQuery.trim()
+        searchableTransactions.filter { tx ->
+            val textMatch = if (query.isBlank()) true else {
+                val displayCategory = CategoryResolver.resolve(tx.category, customCats).displayName
+                when (searchFilter) {
+                    "Title"    -> tx.title.contains(query, ignoreCase = true)
+                    "Category" -> tx.category.contains(query, ignoreCase = true) || displayCategory.contains(query, ignoreCase = true)
+                    "Account"  -> tx.getAccountName(consolidateAccounts).contains(query, ignoreCase = true)
+                    "Type"     -> tx.type.contains(query, ignoreCase = true)
+                    else       -> {
+                        val noteText = tx.note?.substringBefore(" [Acc:")?.trim().orEmpty()
+                        tx.title.contains(query, ignoreCase = true) ||
+                            tx.category.contains(query, ignoreCase = true) ||
+                            displayCategory.contains(query, ignoreCase = true) ||
+                            noteText.contains(query, ignoreCase = true) ||
+                            tx.getAccountName(consolidateAccounts).contains(query, ignoreCase = true)
+                    }
                 }
             }
+            val typeMatch = filterTypes.isEmpty() || filterTypes.any { it.equals(tx.type, ignoreCase = true) }
+            val catMatch = filterCategories.isEmpty() || run {
+                val displayCat = CategoryResolver.resolve(tx.category, customCats).displayName
+                filterCategories.any { tx.category.equals(it, ignoreCase = true) || displayCat.equals(it, ignoreCase = true) }
+            }
+            val accMatch = filterAccounts.isEmpty() ||
+                filterAccounts.any { it.equals(tx.getAccountName(consolidateAccounts), ignoreCase = true) }
+            textMatch && typeMatch && catMatch && accMatch
         }
-        val typeMatch = filterTypes.isEmpty() || filterTypes.any { it.equals(tx.type, ignoreCase = true) }
-        val catMatch  = filterCategories.isEmpty() || run {
-            val displayCat = CategoryResolver.resolve(tx.category, customCats).displayName
-            filterCategories.any { tx.category.equals(it, ignoreCase = true) || displayCat.equals(it, ignoreCase = true) }
-        }
-        val accMatch  = filterAccounts.isEmpty() || filterAccounts.any { it.equals(tx.getAccountName(consolidateAccounts), ignoreCase = true) }
-        textMatch && typeMatch && catMatch && accMatch
     }
 
     // Monthly aggregates (specific to selected wallet)
-    val totalIncome = monthTransactions.filter { it.type == "INCOME" }.sumOf { it.amount }
-    val totalExpense = monthTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+    val (totalIncome, totalExpense) = remember(monthTransactions) {
+        monthTransactions.fold(0.0 to 0.0) { totals, transaction ->
+            when (transaction.type) {
+                "INCOME" -> totals.first + transaction.amount to totals.second
+                "EXPENSE" -> totals.first to totals.second + transaction.amount
+                else -> totals
+            }
+        }
+    }
     val netBalance = totalIncome - totalExpense
     val totalWealth = visibleRecordsAccounts.sumOf { walletsBalances[it.name] ?: 0.0 }
 
@@ -2293,6 +2324,26 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     val thisMonthBanner = remember(Unit) { sdfBanner.format(java.util.Date()) }
     val autoTrackedCount = remember(txs) {
         txs.count { tx -> !tx.smsSender.isNullOrBlank() && sdfBanner.format(java.util.Date(tx.timestamp)) == thisMonthBanner
+        }
+    }
+    val todayGroupingCalendar = Calendar.getInstance()
+    val todayGroupingKey = todayGroupingCalendar.get(Calendar.YEAR) * 1000 +
+        todayGroupingCalendar.get(Calendar.DAY_OF_YEAR)
+    val groupedTransactions = remember(visibleTransactions, todayGroupingKey) {
+        visibleTransactions.sortedByDescending { it.timestamp }.groupBy {
+            val cal = Calendar.getInstance().apply { timeInMillis = it.timestamp }
+            val today = todayGroupingCalendar
+            val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
+
+            if (cal.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
+                cal.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)) {
+                "Today"
+            } else if (cal.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
+                cal.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) {
+                "Yesterday"
+            } else {
+                SimpleDateFormat("EEEE, dd MMM yyyy", Locale.getDefault()).format(cal.time)
+            }
         }
     }
 
@@ -3121,23 +3172,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             }
         } else {
             // Group transactions by date
-            val grouped = visibleTransactions.sortedByDescending { it.timestamp }.groupBy {
-                val cal = Calendar.getInstance().apply { timeInMillis = it.timestamp }
-                val today = Calendar.getInstance()
-                val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-
-                if (cal.get(Calendar.YEAR) == today.get(Calendar.YEAR) &&
-                    cal.get(Calendar.DAY_OF_YEAR) == today.get(Calendar.DAY_OF_YEAR)) {
-                    "Today"
-                } else if (cal.get(Calendar.YEAR) == yesterday.get(Calendar.YEAR) &&
-                    cal.get(Calendar.DAY_OF_YEAR) == yesterday.get(Calendar.DAY_OF_YEAR)) {
-                    "Yesterday"
-                } else {
-                    SimpleDateFormat("EEEE, dd MMM yyyy", Locale.getDefault()).format(cal.time)
-                }
-            }
-
-            grouped.forEach { (dateStr, txList) ->
+            groupedTransactions.forEach { (dateStr, txList) ->
                 stickyHeader {
                     Column(modifier = Modifier.fillMaxWidth().background(c.effectiveBg)) {
                     Row(
@@ -3805,33 +3840,41 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
     }
     val (analysisStart, analysisEnd) = getAnalyticsRange(rawMonthYear, timeFilter, anchorTime)
 
-    val filteredTransactions = txs.filter { tx ->
-        tx.timestamp in analysisStart..analysisEnd
+    val filteredTransactions = remember(txs, analysisStart, analysisEnd) {
+        txs.filter { tx -> tx.timestamp in analysisStart..analysisEnd }
     }
 
-    val expenses = filteredTransactions.filter { it.type == "EXPENSE" }
-    val incomes = filteredTransactions.filter { it.type == "INCOME" }
+    val expenses = remember(filteredTransactions) { filteredTransactions.filter { it.type == "EXPENSE" } }
+    val incomes = remember(filteredTransactions) { filteredTransactions.filter { it.type == "INCOME" } }
     val overviewTransactions = when (selectedMode) {
         AnalyticsMode.INCOME_OVERVIEW, AnalyticsMode.INCOME_FLOW -> incomes
         else -> expenses
     }
-    val totalOverviewSum = overviewTransactions.sumOf { it.amount }
-    val categoryTotals = overviewTransactions.groupBy { it.category }.map { (catName, list) ->
-        val sumObj = list.sumOf { it.amount }
-        val resolved = CategoryResolver.resolve(catName, customCats)
-        DisplayCategorySpend(
-            category = resolved,
-            total = sumObj,
-            percentage = if (totalOverviewSum > 0.0) sumObj / totalOverviewSum else 0.0
-        )
-    }.sortedByDescending { it.total }
+    val totalOverviewSum = remember(overviewTransactions) { overviewTransactions.sumOf { it.amount } }
+    val categoryTotals = remember(overviewTransactions, customCats, totalOverviewSum) {
+        overviewTransactions.groupBy { it.category }.map { (catName, list) ->
+            val sumObj = list.sumOf { it.amount }
+            val resolved = CategoryResolver.resolve(catName, customCats)
+            DisplayCategorySpend(
+                category = resolved,
+                total = sumObj,
+                percentage = if (totalOverviewSum > 0.0) sumObj / totalOverviewSum else 0.0
+            )
+        }.sortedByDescending { it.total }
+    }
     // Apply analytics category filter
-    val filteredCategoryTotals = if (analyticsCategoryFilter.isEmpty()) categoryTotals
-    else categoryTotals.filter { it.category.name in analyticsCategoryFilter }
+    val filteredCategoryTotals = remember(categoryTotals, analyticsCategoryFilter) {
+        if (analyticsCategoryFilter.isEmpty()) categoryTotals
+        else categoryTotals.filter { it.category.name in analyticsCategoryFilter }
+    }
     // Recalculate percentages relative to the filtered subset so the donut fills 100%
-    val filteredOverviewTotal = filteredCategoryTotals.sumOf { it.total }
-    val recalcCategoryTotals = if (analyticsCategoryFilter.isEmpty()) filteredCategoryTotals
-    else filteredCategoryTotals.map { it.copy(percentage = if (filteredOverviewTotal > 0) it.total / filteredOverviewTotal else 0.0) }
+    val filteredOverviewTotal = remember(filteredCategoryTotals) { filteredCategoryTotals.sumOf { it.total } }
+    val recalcCategoryTotals = remember(filteredCategoryTotals, analyticsCategoryFilter, filteredOverviewTotal) {
+        if (analyticsCategoryFilter.isEmpty()) filteredCategoryTotals
+        else filteredCategoryTotals.map {
+            it.copy(percentage = if (filteredOverviewTotal > 0) it.total / filteredOverviewTotal else 0.0)
+        }
+    }
     // Budgeted-only filter: recalculate percentages relative to budgeted subset.
     // IMPORTANT: `monthlyBudgets` is backed by a Room Flow keyed on the selected month
     // (flatMapLatest), so right after navigating to a different period it can briefly
@@ -3861,11 +3904,19 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
     // otherwise Account Analysis inherits whatever budgeted-only state was last left on
     // in Expense/Income Overview, wiping out income (and sometimes expense) entries for
     // periods that don't happen to share the same budgeted categories.
-    val categoryFilteredTxns = when {
-        analyticsShowBudgetedOnly && selectedMode != AnalyticsMode.ACCOUNT_ANALYSIS ->
-            filteredTransactions.filter { it.category.lowercase() in budgetedCatNamesForFilter }
-        analyticsCategoryFilter.isEmpty() -> filteredTransactions
-        else -> filteredTransactions.filter { it.category in analyticsCategoryFilter }
+    val categoryFilteredTxns = remember(
+        filteredTransactions,
+        analyticsShowBudgetedOnly,
+        selectedMode,
+        analyticsCategoryFilter,
+        budgetedCatNamesForFilter
+    ) {
+        when {
+            analyticsShowBudgetedOnly && selectedMode != AnalyticsMode.ACCOUNT_ANALYSIS ->
+                filteredTransactions.filter { it.category.lowercase() in budgetedCatNamesForFilter }
+            analyticsCategoryFilter.isEmpty() -> filteredTransactions
+            else -> filteredTransactions.filter { it.category in analyticsCategoryFilter }
+        }
     }
     val flowPoints = remember(categoryFilteredTxns, analysisStart, analysisEnd) {
         buildDailyFlowPoints(categoryFilteredTxns, analysisStart, analysisEnd)
@@ -6112,11 +6163,19 @@ private fun buildDailyFlowPoints(
     start: Long,
     end: Long
 ): List<AnalyticsFlowPoint> {
-    val totalsByDay = transactions.groupBy {
-        SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(Date(it.timestamp))
+    val totalsByDay = mutableMapOf<String, Pair<Double, Double>>()
+    val keyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
+    for (transaction in transactions) {
+        if (transaction.type != "INCOME" && transaction.type != "EXPENSE") continue
+        val key = keyFormat.format(Date(transaction.timestamp))
+        val totals = totalsByDay[key] ?: (0.0 to 0.0)
+        totalsByDay[key] = if (transaction.type == "INCOME") {
+            totals.first + transaction.amount to totals.second
+        } else {
+            totals.first to totals.second + transaction.amount
+        }
     }
 
-    val keyFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
     val shortFormat = SimpleDateFormat("dd MMM", Locale.getDefault())
     val fullFormat = SimpleDateFormat("EEE, dd MMM", Locale.getDefault())
     val weekdayFormat = SimpleDateFormat("EEE", Locale.getDefault())
@@ -6140,15 +6199,15 @@ private fun buildDailyFlowPoints(
     while (!calendar.after(lastDay)) {
         val time = calendar.timeInMillis
         val key = keyFormat.format(Date(time))
-        val dayTransactions = totalsByDay[key].orEmpty()
+        val (income, expense) = totalsByDay[key] ?: (0.0 to 0.0)
         points += AnalyticsFlowPoint(
             dateMillis = time,
             shortLabel = shortFormat.format(Date(time)),
             fullLabel = fullFormat.format(Date(time)),
             dayOfWeekLabel = weekdayFormat.format(Date(time)),
             dayOfMonthLabel = dayNumberFormat.format(Date(time)),
-            income = dayTransactions.filter { it.type == "INCOME" }.sumOf { it.amount },
-            expense = dayTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+            income = income,
+            expense = expense
         )
         calendar.add(Calendar.DAY_OF_MONTH, 1)
     }
@@ -6189,14 +6248,22 @@ private fun buildAccountAnalytics(transactions: List<TransactionEntry>, appColor
         Color(0xFF26C6DA)
     )
 
-    return transactions.groupBy { it.getAccountName() }
-        .entries
-        .toList()
+    val totalsByAccount = mutableMapOf<String, Pair<Double, Double>>()
+    transactions.forEach { tx ->
+        if (tx.type != "INCOME" && tx.type != "EXPENSE") return@forEach
+        val accountName = tx.getAccountName()
+        val totals = totalsByAccount[accountName] ?: (0.0 to 0.0)
+        totalsByAccount[accountName] = if (tx.type == "INCOME") {
+            totals.first + tx.amount to totals.second
+        } else {
+            totals.first to totals.second + tx.amount
+        }
+    }
+
+    return totalsByAccount.entries
         .mapIndexed { index, entry ->
             val accountName = entry.key
-            val accountTransactions = entry.value
-            val income = accountTransactions.filter { it.type == "INCOME" }.sumOf { it.amount }
-            val expense = accountTransactions.filter { it.type == "EXPENSE" }.sumOf { it.amount }
+            val (income, expense) = entry.value
             AccountAnalyticsSummary(
                 accountName = accountName,
                 income = income,
@@ -13161,22 +13228,31 @@ fun ExportCsvDialog(
 ) {
     val c = LocalAppColors.current
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val excelExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) { uri ->
         if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(viewModel.getExcelData())
+            coroutineScope.launch {
+                try {
+                    viewModel.writeExcelToUri(context, uri)
+                    Toast.makeText(context, "Excel exported successfully!", Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Excel export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
-            Toast.makeText(context, "Excel exported successfully!", Toast.LENGTH_SHORT).show()
-            onDismiss()
         }
     }
     val pdfExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         if (uri != null) {
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                output.write(viewModel.getPdfData())
+            coroutineScope.launch {
+                try {
+                    viewModel.writePdfToUri(context, uri)
+                    Toast.makeText(context, "PDF exported successfully!", Toast.LENGTH_SHORT).show()
+                    onDismiss()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "PDF export failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
-            Toast.makeText(context, "PDF exported successfully!", Toast.LENGTH_SHORT).show()
-            onDismiss()
         }
     }
     ModernDialogFrame(
