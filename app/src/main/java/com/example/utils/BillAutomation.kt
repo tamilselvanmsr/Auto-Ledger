@@ -44,13 +44,18 @@ private data class Evidence(val key: String, val amount: Double, val timestamp: 
  */
 object BillAutomation {
     private const val PREFS = "finance_settings"
-    private const val REJECTED = "rejected_bill_matches"
+    private const val UNDONE = "rejected_bill_matches"      // moved back with Undo: left alone until the next manual scan
+    private const val NOT_THIS = "not_this_bill_matches"    // answered "Not this": never matched again
     private const val ASKED = "asked_bill_matches"
     private const val ASK_ID_BASE = 7_200_000
     private const val ASK_MAX_AGE_DAYS = 10
+    private const val ASK_MAX_AGE_DAYS_SCAN = 45
     private const val SAME_BILL_DAYS = 3
     private const val NOTICE_DAYS = 7
     private const val MAX_ROUNDS = 12
+
+    /** Keys of the Upcoming rows shown as NEW until the Upcoming screen is closed. */
+    const val NEW_ROWS_PREF_KEY = "new_upcoming_rows"
 
     const val ACTION_PAID = "com.example.action.BILL_PAID"
     const val ACTION_NOT_THIS = "com.example.action.BILL_NOT_THIS"
@@ -68,25 +73,40 @@ object BillAutomation {
     /** Forgets what was already added or answered, for a clean restore. */
     fun reset(context: Context) {
         SmsBillKeys.reset(context)
-        prefs(context).edit().remove(REJECTED).remove(ASKED).apply()
+        prefs(context).edit().remove(UNDONE).remove(NOT_THIS).remove(ASKED).remove(NEW_ROWS_PREF_KEY).apply()
     }
 
     private fun matchKey(title: String, due: Long, txKey: String) = "$title|$due|$txKey"
 
-    /** Remembers that the payment [txKey] isn't for this bill, so it isn't matched again. */
-    fun reject(context: Context, title: String, due: Long, txKey: String) = addToSet(context, REJECTED, matchKey(title, due, txKey))
+    /** Remembers that this bill was moved back with Undo, so it isn't marked again before the user scans the inbox. */
+    fun undone(context: Context, title: String, due: Long, txKey: String) = addToSet(context, UNDONE, matchKey(title, due, txKey))
+
+    private fun ruledOut(context: Context) = storedSet(context, UNDONE) + storedSet(context, NOT_THIS)
+
+    fun itemRowKey(itemId: Int) = "item-$itemId"
+    fun doneRowKey(entryId: Long) = "done-$entryId"
+    fun newRows(context: Context): Set<String> = storedSet(context, NEW_ROWS_PREF_KEY)
+    fun clearNewRows(context: Context) = prefs(context).edit().remove(NEW_ROWS_PREF_KEY).apply()
+    private fun markNew(context: Context, rowKey: String) = addToSet(context, NEW_ROWS_PREF_KEY, rowKey)
 
     private fun money(amount: Double) = "₹" + String.format(Locale.US, "%,.2f", amount)
     private fun day(millis: Long) = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(millis))
 
-    /** [since]: card payments from then on may be merged with the bank debit behind them. */
+    /**
+     * [since]: card payments from then on may be merged with the bank debit behind them.
+     * [manualScan]: the user pressed Scan Inbox, so bills moved back with Undo are matched again and
+     * unanswered questions are asked again.
+     */
     suspend fun process(
         context: Context,
         dao: FinanceDao,
         messages: List<IncomingSms>,
         since: Long,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        manualScan: Boolean = false
     ): BillAutomationResult = lock.withLock {
+        if (manualScan) prefs(context).edit().remove(UNDONE).remove(ASKED).apply()
+        val askDays = if (manualScan) ASK_MAX_AGE_DAYS_SCAN else ASK_MAX_AGE_DAYS
         val result = BillAutomationResult()
         val patterns = storedSet(context, "sms_blocklist_patterns")
         val confirmations = mutableListOf<Pair<PaymentConfirmation, IncomingSms>>()
@@ -98,6 +118,7 @@ object BillAutomation {
             val mentionsMandate = sms.body.contains("mandate", ignoreCase = true)
             if (mentionsMandate && MandateImport.parse(sms.body, sms.sender, sms.timestamp) != null) {
                 MandateImport.importIfMandate(context, dao, sms.body, sms.sender, sms.timestamp)?.let {
+                    markNew(context, itemRowKey(it.id))
                     result.messages += "Added to Upcoming" to "${it.title}: ${money(it.amount)}, from its e-mandate SMS."
                 }
                 continue
@@ -123,8 +144,8 @@ object BillAutomation {
         SkippedSms.add(context, skipped)
 
         mergeCardPayments(dao, since, now, result)
-        settleBills(context, dao, now, result)
-        settleConfirmedBills(context, dao, confirmations, now, result)
+        settleBills(context, dao, now, askDays, result)
+        settleConfirmedBills(context, dao, confirmations, now, askDays, result)
         result
     }
 
@@ -148,6 +169,7 @@ object BillAutomation {
         if (same != null) {
             if (UpcomingSchedule.nextDue(same) != null && !BillMatcher.sameAmount(same.amount, bill.amount)) {
                 dao.updateRecurringTransaction(same.copy(amount = bill.amount))
+                markNew(context, itemRowKey(same.id))
                 result.messages += "Bill updated" to "${same.title}: now ${money(bill.amount)}, due ${day(same.startDate)}."
             }
             return
@@ -170,6 +192,7 @@ object BillAutomation {
             )
         )
         SmsBillKeys.link(context, key, itemId)
+        markNew(context, itemRowKey(itemId.toInt()))
         result.messages += "Added to Upcoming" to "${bill.title}: ${money(bill.amount)}, due ${day(bill.dueDate)}."
     }
 
@@ -191,6 +214,7 @@ object BillAutomation {
             )
         )
         UpcomingReminders.cancel(context, item.id)
+        markNew(context, itemRowKey(item.id))
         result.messages += "Bill updated" to "${item.title}: ${money(notice.amount)} will be debited on ${day(notice.date)}."
     }
 
@@ -238,8 +262,8 @@ object BillAutomation {
 
     // ── Marking paid ──────────────────────────────────────────────────────────
 
-    private suspend fun settleBills(context: Context, dao: FinanceDao, now: Long, result: BillAutomationResult) {
-        val rejected = storedSet(context, REJECTED)
+    private suspend fun settleBills(context: Context, dao: FinanceDao, now: Long, askDays: Int, result: BillAutomationResult) {
+        val ruledOut = ruledOut(context)
         // More than one round, for a repeating item with several payments since it was last marked.
         for (round in 0 until MAX_ROUNDS) {
             val open = openItems(dao)
@@ -249,10 +273,10 @@ object BillAutomation {
                 .filter { BillMatcher.txKey(it) !in used }.sortedBy { it.timestamp }
             val claims = open.mapNotNull { (item, due) ->
                 val card = BillMatcher.billedCardOf(item)?.let { accountFor(dao, it, null)?.name }
-                fun allowed(tx: TransactionEntry) = matchKey(item.title, due, BillMatcher.txKey(tx)) !in rejected
+                fun allowed(tx: TransactionEntry) = matchKey(item.title, due, BillMatcher.txKey(tx)) !in ruledOut
                 val certain = transactions.firstOrNull { BillMatcher.settles(it, item, due, card) && allowed(it) }
                 if (certain == null) {
-                    transactions.lastOrNull { BillMatcher.mightSettle(it, item, due, card) && allowed(it) }?.let { ask(context, item, due, evidenceOf(it), now) }
+                    transactions.lastOrNull { BillMatcher.mightSettle(it, item, due, card) && allowed(it) }?.let { ask(context, item, due, evidenceOf(it), now, askDays) }
                 }
                 certain?.let { Triple(item, due, it) }
             }
@@ -266,7 +290,7 @@ object BillAutomation {
                         "${item.title}: ${money(tx.amount)}, due ${day(due)}. You can undo it under Completed in Upcoming."
                     marked = true
                 } else {
-                    ask(context, item, due, evidenceOf(tx), now)
+                    ask(context, item, due, evidenceOf(tx), now, askDays)
                 }
             }
             if (!marked) return
@@ -281,46 +305,61 @@ object BillAutomation {
         dao: FinanceDao,
         confirmations: List<Pair<PaymentConfirmation, IncomingSms>>,
         now: Long,
+        askDays: Int,
         result: BillAutomationResult
     ) {
-        val rejected = storedSet(context, REJECTED)
-        for ((payment, sms) in confirmations) {
+        val ruledOut = ruledOut(context)
+        // Exact amounts first, so that a payment of nearly the same amount can't take their bill.
+        for (exactOnly in listOf(true, false)) for ((payment, sms) in confirmations) {
             // By day, because the same SMS has a slightly different time when it arrives and in the inbox.
             val key = "sms|${sms.body.hashCode()}|${UpcomingSchedule.startOfDay(sms.timestamp)}"
             if (history(context).any { it.paidBy == key }) continue
-            val answers = openItems(dao).filter { (item, due) -> matchKey(item.title, due, key) !in rejected }
+            val answers = openItems(dao).filter { (item, due) -> matchKey(item.title, due, key) !in ruledOut }
                 .groupBy { (item, due) -> BillMatcher.confirms(payment, sms.timestamp, item, due) }
-            val paid = answers[BillMatcher.Answer.PAID].orEmpty()
+            val exact = answers[BillMatcher.Answer.PAID].orEmpty()
+            if (exactOnly && exact.size != 1) continue
+            val paid = exact.ifEmpty { answers[BillMatcher.Answer.NEAR].orEmpty() }
             val (item, due) = paid.ifEmpty { answers[BillMatcher.Answer.ASK].orEmpty() }.minByOrNull { it.second } ?: continue
             if (paid.size == 1) {
-                markPaid(context, dao, item, due, key, sms.timestamp)
-                result.messages += "Marked as paid" to "${item.title}: ${money(item.amount)}, due ${day(due)}. You can undo it under Completed in Upcoming."
+                val amount = if (exact.isEmpty()) BillMatcher.nearAmount(payment, item) ?: item.amount else item.amount
+                markPaid(context, dao, item, due, key, sms.timestamp, amount)
+                val paidText = if (exact.isEmpty()) "${money(amount)} paid for a bill of ${money(item.amount)}" else money(amount)
+                result.messages += "Marked as paid" to "${item.title}: $paidText, due ${day(due)}. You can undo it under Completed in Upcoming."
             } else {
-                ask(context, item, due, Evidence(key, payment.amounts.first(), sms.timestamp), now)
+                ask(context, item, due, Evidence(key, payment.amounts.first(), sms.timestamp), now, askDays)
             }
         }
     }
 
     private fun history(context: Context) = UpcomingSchedule.parseHistory(prefs(context).getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]"))
 
-    private suspend fun markPaid(context: Context, dao: FinanceDao, item: RecurringTransaction, due: Long, txKey: String, paidAt: Long) {
+    private suspend fun markPaid(
+        context: Context,
+        dao: FinanceDao,
+        item: RecurringTransaction,
+        due: Long,
+        txKey: String,
+        paidAt: Long,
+        amount: Double = item.amount
+    ) {
         dao.updateRecurringTransaction(item.copy(lastExecutedDate = due))
         UpcomingReminders.cancel(context, item.id)
         val history = history(context)
         var entryId = System.currentTimeMillis()
         while (history.any { it.id == entryId }) entryId++
         val entry = UpcomingDoneEntry(
-            id = entryId, itemId = item.id, title = item.title, amount = item.amount, type = item.type, category = item.category,
+            id = entryId, itemId = item.id, title = item.title, amount = amount, type = item.type, category = item.category,
             frequency = item.frequency, dueDate = due, doneAt = paidAt, paidBy = txKey
         )
         val updated = (history + entry).sortedByDescending { it.doneAt }.take(UpcomingSchedule.HISTORY_LIMIT)
         prefs(context).edit().putString(UpcomingSchedule.HISTORY_PREF_KEY, UpcomingSchedule.historyToJson(updated)).apply()
+        markNew(context, doneRowKey(entryId))
     }
 
     /** Asks once, with a notification, whether [payment] settles [item]. */
-    private fun ask(context: Context, item: RecurringTransaction, due: Long, payment: Evidence, now: Long) {
+    private fun ask(context: Context, item: RecurringTransaction, due: Long, payment: Evidence, now: Long, maxAgeDays: Int) {
         val key = matchKey(item.title, due, payment.key)
-        if (now - payment.timestamp > ASK_MAX_AGE_DAYS * BillMatcher.DAY_MS || key in storedSet(context, ASKED)) return
+        if (now - payment.timestamp > maxAgeDays * BillMatcher.DAY_MS || key in storedSet(context, ASKED)) return
         try {
             UpcomingReminders.ensureChannel(context)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -367,7 +406,7 @@ object BillAutomation {
         if (intent.action == ACTION_PAID) {
             markPaid(context, dao, item, due, txKey, intent.getLongExtra(EXTRA_TX_TIME, System.currentTimeMillis()))
         } else {
-            reject(context, item.title, due, txKey)
+            addToSet(context, NOT_THIS, matchKey(item.title, due, txKey))
         }
     }
 }

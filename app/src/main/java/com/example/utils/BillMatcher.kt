@@ -15,6 +15,9 @@ object BillMatcher {
     private const val PAYEE_DAYS = 5
     private const val WEEKLY_DAYS = 3
     private const val NAMED_DAYS_BEFORE = 15
+
+    /** How far a named bill's payment may be from the billed amount: a discount, cashback or a late fee. */
+    private const val NEAR_AMOUNT = 0.20
     private const val CARD_PAYMENT_TITLE = "Credit Card Payment"
 
     /** Words in a bill's name that don't say whose bill it is. */
@@ -73,7 +76,8 @@ object BillMatcher {
 
     private fun isSmsBill(item: RecurringTransaction) = item.note?.startsWith(SMS_BILL_NOTE) == true
 
-    enum class Answer { PAID, ASK, NO }
+    /** NEAR = paid too, but not exactly the billed amount. */
+    enum class Answer { PAID, NEAR, ASK, NO }
 
     /** Whether the biller's confirmation [payment], received at [timestamp], settles [item]'s occurrence due on [due]. */
     fun confirms(payment: PaymentConfirmation, timestamp: Long, item: RecurringTransaction, due: Long): Answer {
@@ -99,10 +103,18 @@ object BillMatcher {
         val named = name.count { it in words(payment.text) }
         return when {
             named == 0 -> Answer.NO
-            named == name.size -> if (sameAmount) Answer.PAID else Answer.ASK
+            named == name.size -> when {
+                sameAmount -> Answer.PAID
+                nearAmount(payment, item) != null -> Answer.NEAR
+                else -> Answer.ASK
+            }
             else -> if (sameAmount) Answer.ASK else Answer.NO
         }
     }
+
+    /** The confirmed amount closest to [item]'s, if it's close enough to be the same bill. */
+    fun nearAmount(payment: PaymentConfirmation, item: RecurringTransaction): Double? =
+        payment.amounts.minByOrNull { abs(it - item.amount) }?.takeIf { abs(it - item.amount) <= item.amount * NEAR_AMOUNT }
 
     private fun words(text: String): Set<String> = text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filterTo(mutableSetOf()) { it.isNotEmpty() }
 

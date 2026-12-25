@@ -91,3 +91,27 @@ jobs:
         with:
           name: unit-test-results
           path: app/build/reports/tests/testDebugUnitTest/
+
+  # A pushed tag also publishes the APK as a GitHub release, described by the tagged commit's message.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download APK
+        uses: actions/download-artifact@v7
+        with:
+          name: AutoLedger-debug
+          path: apk
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git log -1 --format=%b | sed '/^Co-Authored-By:/Id' > notes.md
+          gh release create "$GITHUB_REF_NAME" apk/AutoLedger-debug.apk --verify-tag --latest --title "AutoLedger $(git log -1 --format=%s)" --notes-file notes.md

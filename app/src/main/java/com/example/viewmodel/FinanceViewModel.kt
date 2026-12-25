@@ -1455,6 +1455,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     )
     val upcomingDoneHistory: StateFlow<List<UpcomingDoneEntry>> = _upcomingDoneHistory.asStateFlow()
 
+    /** Rows that an SMS added, changed or marked paid since the Upcoming screen was last closed. */
+    private val _newUpcomingRows = MutableStateFlow(BillAutomation.newRows(getApplication()))
+    val newUpcomingRows: StateFlow<Set<String>> = _newUpcomingRows.asStateFlow()
+
+    fun clearNewUpcomingRows() = BillAutomation.clearNewRows(getApplication())
+
     private fun saveUpcomingHistory(entries: List<UpcomingDoneEntry>) {
         val capped = entries.sortedByDescending { it.doneAt }.take(UpcomingSchedule.HISTORY_LIMIT)
         _upcomingDoneHistory.value = capped
@@ -1467,6 +1473,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val storedSettingsListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { stored, key ->
         when (key) {
             UpcomingSchedule.HISTORY_PREF_KEY -> _upcomingDoneHistory.value = UpcomingSchedule.parseHistory(stored.getString(key, "[]"))
+            BillAutomation.NEW_ROWS_PREF_KEY -> _newUpcomingRows.value = BillAutomation.newRows(getApplication())
             "backup_frequency" -> _backupFrequency.value = stored.getString(key, "MANUAL") ?: "MANUAL"
         }
     }
@@ -1573,7 +1580,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     /** Rolls the item back one occurrence (so it's due again) and drops the Completed entry. */
     fun undoUpcomingDone(entry: UpcomingDoneEntry) {
         viewModelScope.launch {
-            entry.paidBy?.let { BillAutomation.reject(getApplication(), entry.title, entry.dueDate, it) }   // or it'd be marked again
+            entry.paidBy?.let { BillAutomation.undone(getApplication(), entry.title, entry.dueDate, it) }   // stays back until the next Scan Inbox
             val item = UpcomingSchedule.undoableItem(entry, repository.getAllRecurringTransactionsSync())
             if (item != null) {
                 repository.updateRecurringTransaction(item.copy(lastExecutedDate = UpcomingSchedule.previousDue(item, entry.dueDate)))
@@ -2831,7 +2838,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
-                val upcoming = BillAutomation.process(getApplication(), db.financeDao(), billSms, since = cutoffTime)
+                val upcoming = BillAutomation.process(getApplication(), db.financeDao(), billSms, since = cutoffTime, manualScan = true)
 
                 if (newImportedFingerprints.isNotEmpty()) {
                     _recentlyImportedFingerprints.value = newImportedFingerprints

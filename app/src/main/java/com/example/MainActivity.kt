@@ -117,6 +117,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.*
+import com.example.utils.BillAutomation
 import com.example.utils.UpcomingDoneEntry
 import com.example.utils.UpcomingSchedule
 import com.example.utils.budgetPace
@@ -1954,7 +1955,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     }
 
     if (showUpcomingScreen) {
-        UpcomingScreen(viewModel = viewModel, onDismiss = { showUpcomingScreen = false })
+        UpcomingScreen(viewModel = viewModel, onDismiss = { showUpcomingScreen = false; viewModel.clearNewUpcomingRows() })
     }
 
     // Overdue reminder shown on each fresh app start (see FinanceViewModel.showOverduePromptOnLaunch);
@@ -15546,6 +15547,7 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
     val c = LocalAppColors.current
     val recurringAll by viewModel.allRecurringTransactions.collectAsStateWithLifecycle()
     val history by viewModel.upcomingDoneHistory.collectAsStateWithLifecycle()
+    val newRows by viewModel.newUpcomingRows.collectAsStateWithLifecycle()
     val customCats by viewModel.allCustomCategories.collectAsStateWithLifecycle()
     val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
     val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
@@ -15568,12 +15570,12 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
     val rows: List<UpcomingRowData> = if (showCompleted) {
         history.filter { matchesQuery(it.title, categoryName(it.category)) }
             .sortedByDescending { it.dueDate }
-            .map { UpcomingRowData("done-${it.id}", it.title, it.amount, it.type, it.category, it.frequency, it.dueDate, entry = it) }
+            .map { UpcomingRowData(BillAutomation.doneRowKey(it.id), it.title, it.amount, it.type, it.category, it.frequency, it.dueDate, entry = it) }
     } else {
         items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { due -> item to due } }
             .filter { (item, _) -> matchesQuery(item.title, categoryName(item.category), item.note) }
             .sortedBy { it.second }
-            .map { (item, due) -> UpcomingRowData("item-${item.id}", item.title, item.amount, item.type, item.category, item.frequency, due, item = item) }
+            .map { (item, due) -> UpcomingRowData(BillAutomation.itemRowKey(item.id), item.title, item.amount, item.type, item.category, item.frequency, due, item = item) }
     }
     // Rows are date-sorted, so groupBy keeps "overdue" (earliest) first on the Upcoming tab and the
     // newest month first on the Completed tab.
@@ -15632,8 +15634,13 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                             Row {
                                 listOf(false to "Upcoming", true to "Completed").forEach { (completedTab, label) ->
                                     val selected = showCompleted == completedTab
+                                    val newCount = if (completedTab) {
+                                        history.count { BillAutomation.doneRowKey(it.id) in newRows }
+                                    } else {
+                                        items.count { BillAutomation.itemRowKey(it.id) in newRows && UpcomingSchedule.nextDue(it) != null }
+                                    }
                                     Text(
-                                        label,
+                                        if (newCount > 0) "$label · $newCount new" else label,
                                         color = if (selected) c.bg else c.textSecondary,
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 12.sp,
@@ -15757,6 +15764,7 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                                             decFormat = decFormat,
                                             customCats = customCats,
                                             todayStart = todayStart,
+                                            isNew = row.key in newRows,
                                             // Right on the row for what was marked from an SMS; for the rest it's in the dialog.
                                             onUndo = row.entry?.takeIf { it.paidBy != null && UpcomingSchedule.undoableItem(it, items) != null }
                                                 ?.let { entry -> { viewModel.undoUpcomingDone(entry) } },
@@ -15933,6 +15941,7 @@ private fun UpcomingRow(
     decFormat: DecimalFormat,
     customCats: List<CustomCategory>,
     todayStart: Long,
+    isNew: Boolean = false,
     onUndo: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
@@ -15971,7 +15980,29 @@ private fun UpcomingRow(
         }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(row.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    row.title,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = c.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isNew) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(color = c.income.copy(alpha = 0.15f), shape = RoundedCornerShape(4.dp)) {
+                        Text(
+                            "NEW",
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = c.income,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(2.dp))
             Text(
                 status + (if (fromSms) "From SMS · " else "") + upcomingRepeatLabel(row.frequency) + " · " + cat.displayName,

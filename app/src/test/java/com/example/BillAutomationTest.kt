@@ -149,15 +149,61 @@ class BillAutomationTest {
         assertNull(UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
     }
 
-    @Test fun `an undone match isn't made again`() = withDao { dao ->
+    private suspend fun moveBack(dao: FinanceDao) {
+        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().remove(UpcomingSchedule.HISTORY_PREF_KEY).commit()
+        dao.updateRecurringTransaction(dao.getAllRecurringTransactionsSync().single().copy(lastExecutedDate = 0L))
+    }
+
+    @Test fun `an undone match is made again only by a manual scan`() = withDao { dao ->
         dao.addCard()
         BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
         val entry = history().single()
-        BillAutomation.reject(app, entry.title, entry.dueDate, entry.paidBy!!)
-        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().remove(UpcomingSchedule.HISTORY_PREF_KEY).commit()
-        dao.updateRecurringTransaction(dao.getAllRecurringTransactionsSync().single().copy(lastExecutedDate = 0L))
+        BillAutomation.undone(app, entry.title, entry.dueDate, entry.paidBy!!)
+        moveBack(dao)
         BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
         assertEquals(time(2027, 1, 7), UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now, manualScan = true)
+        assertNull(UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
+    }
+
+    @Test fun `a match answered with Not this stays ruled out, even for a manual scan`() = withDao { dao ->
+        dao.addCard()
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
+        val entry = history().single()
+        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit()
+            .putStringSet("not_this_bill_matches", setOf("${entry.title}|${entry.dueDate}|${entry.paidBy}")).commit()
+        moveBack(dao)
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now, manualScan = true)
+        assertEquals(time(2027, 1, 7), UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
+    }
+
+    @Test fun `added and marked rows are new until Upcoming is closed`() = withDao { dao ->
+        dao.addCard()
+        BillAutomation.process(app, dao, listOf(billSms), since, time(2026, 12, 21))
+        val item = BillAutomation.itemRowKey(dao.getAllRecurringTransactionsSync().single().id)
+        assertEquals(setOf(item), BillAutomation.newRows(app))
+        BillAutomation.clearNewRows(app)
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now, manualScan = true)
+        assertEquals(setOf(BillAutomation.doneRowKey(history().single().id)), BillAutomation.newRows(app))
+        BillAutomation.clearNewRows(app)
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now, manualScan = true)
+        assertTrue(BillAutomation.newRows(app).isEmpty())
+    }
+
+    @Test fun `an old Airtel Black payment of 100 less marks the bill added by hand`() = withDao { dao ->
+        dao.insertRecurringTransaction(planned("Airtel Black", 587.64, time(2026, 12, 13), UpcomingSchedule.ONCE))
+        val paid = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
+        BillAutomation.process(app, dao, listOf(paid), since, time(2026, 12, 26), manualScan = true)
+        assertNull(UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
+        assertEquals("what was really paid", 487.64, history().single().amount, 0.001)
+    }
+
+    @Test fun `an exact payment takes the bill before a nearly equal one`() = withDao { dao ->
+        dao.insertRecurringTransaction(planned("Airtel Black", 587.64, time(2026, 12, 13), UpcomingSchedule.ONCE))
+        val near = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
+        val exact = near.copy(body = airtelBody.replace("487.64", "587.64"), timestamp = time(2026, 12, 8, 9))
+        BillAutomation.process(app, dao, listOf(near, exact), since, time(2026, 12, 10))
+        assertEquals(587.64, history().single().amount, 0.001)
     }
 
     private fun planned(title: String, amount: Double, due: Long, frequency: String = "MONTHLY") = RecurringTransaction(
@@ -188,7 +234,8 @@ class BillAutomationTest {
         fun answer(title: String, amount: Double, due: Long = time(2026, 12, 15)) = BillMatcher.confirms(payment, at, planned(title, amount, due), due)
         assertEquals(BillMatcher.Answer.PAID, answer("Bescom", 1515.0))
         assertEquals(BillMatcher.Answer.PAID, answer("Bescom", 1540.03))
-        assertEquals(BillMatcher.Answer.ASK, answer("Bescom", 1400.0))
+        assertEquals(BillMatcher.Answer.NEAR, answer("Bescom", 1400.0))
+        assertEquals(BillMatcher.Answer.ASK, answer("Bescom", 1000.0))
         assertEquals(BillMatcher.Answer.ASK, answer("Bescom Electricity", 1515.0))
         assertEquals(BillMatcher.Answer.NO, answer("House Rent", 1515.0))
         assertEquals(BillMatcher.Answer.NO, answer("Bescom", 1515.0, time(2027, 1, 15)))
@@ -257,11 +304,11 @@ class BillAutomationTest {
                 "Click on the link for more details: https://example.com - Tata Neu",
             "JX-TATANU-S", time(2026, 12, 8, 9), parsed = false
         )
-        // Airtel's payment is for less than its bill, so that one is asked about rather than marked.
+        // Airtel's payment is for a little less than its bill, which still counts as paid.
         val airtelPaid = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
         BillAutomation.process(app, dao, bills + actPaid + airtelPaid, since, time(2026, 12, 8, 10))
         assertEquals(
-            setOf(Triple("Airtel Black", 587.64, time(2026, 12, 13)), Triple("ACT Fibernet", 914.5, null)),
+            setOf(Triple("Airtel Black", 587.64, null), Triple("ACT Fibernet", 914.5, null)),
             summary(dao.getAllRecurringTransactionsSync())
         )
         assertTrue(dao.getAllTransactionsOnce().isEmpty())

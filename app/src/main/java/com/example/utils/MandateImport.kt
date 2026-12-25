@@ -146,8 +146,9 @@ object MandateImport {
                 !existing.autoLog && (sameHubId || sameBill)
             }
             if (alreadyThere) return@withLock null
-            SmsBillKeys.link(context, key, dao.insertRecurringTransactionReturningId(item))
-            item
+            val itemId = dao.insertRecurringTransactionReturningId(item)
+            SmsBillKeys.link(context, key, itemId)
+            item.copy(id = itemId.toInt())
         }
     }
 
