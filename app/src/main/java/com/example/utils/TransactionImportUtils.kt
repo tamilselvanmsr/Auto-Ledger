@@ -43,8 +43,9 @@ fun ccSnapshotTags(creditLimit: Double, availableLimit: Double): String =
  * null if this snapshot doesn't carry them (e.g. a regular bank balance sync). */
 fun parseCcSnapshotTags(note: String?): Pair<Double, Double>? {
     val n = note ?: return null
-    val limit = "\\[CCLimit: ([0-9.]+)]".toRegex().find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
-    val avail = "\\[CCAvail: ([0-9.]+)]".toRegex().find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+    // Available can be negative (over the limit), and a Double of 1 crore or more prints as "1.0E7".
+    val limit = "\\[CCLimit: (-?[0-9.]+(?:E[0-9]+)?)]".toRegex().find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
+    val avail = "\\[CCAvail: (-?[0-9.]+(?:E[0-9]+)?)]".toRegex().find(n)?.groupValues?.getOrNull(1)?.toDoubleOrNull()
     return if (limit != null && avail != null) limit to avail else null
 }
 

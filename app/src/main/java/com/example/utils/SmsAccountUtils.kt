@@ -256,6 +256,20 @@ fun accountTypeAndLabelFor(kind: SmsCardKind, displayBankName: String, last4: St
     }
 }
 
+/** Whether [ref] (an account name or a sender) matches a pattern in the user's SMS blocklist:
+ *  `abc*` = starts with, `*abc` = ends with, `*abc*` or a plain `abc` = contains. */
+fun matchesSmsBlocklist(ref: String, patterns: Set<String>): Boolean {
+    val lower = ref.lowercase().trim()
+    return patterns.any { pattern ->
+        val p = pattern.lowercase().trim()
+        when {
+            p.startsWith("*") && p.endsWith("*") && p.length > 2 -> lower.contains(p.substring(1, p.length - 1))
+            p.startsWith("*") -> lower.endsWith(p.substring(1))
+            p.endsWith("*") -> lower.startsWith(p.dropLast(1))
+            else -> lower.contains(p)
+        }
+    }
+}
 
 fun isSmsTrackingBlocked(account: Account, blockedAccountIds: Set<String>): Boolean {
     return blockedAccountIds.contains(account.id)

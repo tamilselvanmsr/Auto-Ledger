@@ -477,7 +477,7 @@ fun computeWalletBalances(
                 } else destRaw
             } else destRaw
             val srcSnap  = latestSnap[srcActual]
-            val destSnap = latestSnap[if (consolidate) destKey else destRaw]
+            val destSnap = latestSnap[destRaw]  // snapshots are keyed by real account name, also when consolidating
             if (srcSnap  == null || tx.timestamp > srcSnap.first)  balances[srcKey]  = (balances[srcKey]  ?: 0.0) - tx.amount
             if (destSnap == null || tx.timestamp > destSnap.first) balances[destKey] = (balances[destKey] ?: 0.0) + tx.amount
             continue
@@ -3645,7 +3645,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     // ── Delete confirmation dialog ────────────────────────────────────────
     if (showDeleteConfirmDialog) {
         val confirmText = when (deleteConfirmMode) {
-            "all"      -> "Delete ALL transactions permanently? This cannot be undone."
+            "all"      -> "Delete ALL transactions, budgets and accounts permanently? This cannot be undone."
             "period"   -> "Delete every transaction in ${formatPeriodLabel(activeMode, anchorTime)}? This cannot be undone."
             "category" -> "Delete all '$selectedDeleteCategory' transactions in ${formatPeriodLabel(activeMode, anchorTime)}? This cannot be undone."
             else       -> ""

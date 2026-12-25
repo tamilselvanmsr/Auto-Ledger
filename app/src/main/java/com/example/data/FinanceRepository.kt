@@ -21,9 +21,10 @@ class FinanceRepository(private val financeDao: FinanceDao) {
         accounts: List<Account>,
         transactions: List<TransactionEntry>,
         budgets: List<BudgetEntry>,
-        customCategories: List<CustomCategory>
+        customCategories: List<CustomCategory>,
+        replaceExisting: Boolean = false
     ) {
-        financeDao.insertRestoreBatch(accounts, transactions, budgets, customCategories)
+        financeDao.insertRestoreBatch(accounts, transactions, budgets, customCategories, replaceExisting)
     }
 
     suspend fun getTransactionsForAccountBefore(accountName: String, timestamp: Long): List<TransactionEntry> =
@@ -162,7 +163,7 @@ class FinanceRepository(private val financeDao: FinanceDao) {
         // Cascade-delete all transactions linked to this account via note "[Acc: name]"
         val account = financeDao.getAccountById(id)
         if (account != null) {
-            financeDao.deleteTransactionsByNotePattern("%[Acc: ${account.name}]%")
+            financeDao.deleteTransactionsForAccount(account.name)
         }
         financeDao.deleteAccountById(id)
     }

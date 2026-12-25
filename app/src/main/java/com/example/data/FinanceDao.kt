@@ -190,13 +190,23 @@ interface FinanceDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAccounts(accounts: List<Account>)
 
+    /** Inserts a parsed backup. With [replaceExisting] the current data is wiped first, in the same
+     *  transaction, so a restore that fails leaves everything as it was. */
     @Transaction
     suspend fun insertRestoreBatch(
         accounts: List<Account>,
         transactions: List<TransactionEntry>,
         budgets: List<BudgetEntry>,
-        customCategories: List<CustomCategory>
+        customCategories: List<CustomCategory>,
+        replaceExisting: Boolean
     ) {
+        if (replaceExisting) {
+            clearAllTransactions()
+            clearAllBudgets()
+            clearAllAccounts()
+            clearAllCustomCategories()
+            clearAllRecurringTransactions()
+        }
         if (accounts.isNotEmpty()) insertAccounts(accounts)
         if (transactions.isNotEmpty()) insertTransactions(transactions)
         if (budgets.isNotEmpty()) insertBudgets(budgets)
@@ -209,8 +219,9 @@ interface FinanceDao {
     @Query("DELETE FROM accounts WHERE id = :id")
     suspend fun deleteAccountById(id: String)
 
-    @Query("DELETE FROM transactions WHERE note LIKE :pattern")
-    suspend fun deleteTransactionsByNotePattern(pattern: String)
+    // instr, not LIKE: "_" or "%" in an account name is a LIKE wildcard and would match other accounts too.
+    @Query("DELETE FROM transactions WHERE instr(note, '[Acc: ' || :accountName || ']') > 0")
+    suspend fun deleteTransactionsForAccount(accountName: String)
 
     @Query("SELECT * FROM accounts WHERE id = :id LIMIT 1")
     suspend fun getAccountById(id: String): Account?

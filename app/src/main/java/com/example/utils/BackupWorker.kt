@@ -53,15 +53,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
             }
 
             val accArray = JSONArray().apply {
-                accounts.forEach { acc ->
-                    put(JSONObject().apply {
-                        put("name", acc.name); put("type", acc.type)
-                        put("lastFour", acc.lastFour ?: JSONObject.NULL)
-                        put("creditLimit", acc.creditLimit); put("balance", acc.balance)
-                        put("availableLimit", acc.availableLimit)
-                        put("sharedLimitGroupId", acc.sharedLimitGroupId ?: JSONObject.NULL)
-                    })
-                }
+                accounts.forEach { put(accountToBackupJson(it)) }
             }
             val txArray = JSONArray().apply {
                 transactions.forEach { tx ->
@@ -150,7 +142,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 val treeUri = android.net.Uri.parse(customPath)
                 val docFolder = DocumentFile.fromTreeUri(applicationContext, treeUri) ?: return
                 docFolder.listFiles()
-                    .filter { it.name?.endsWith(".json") == true || it.name?.endsWith(".csv") == true }
+                    .filter { isAppBackupFile(it.name) }
                     .sortedByDescending { it.lastModified() }
                     .drop(maxKeep)
                     .forEach { it.delete() }
@@ -158,7 +150,7 @@ class BackupWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx
                 val folder = if (customPath.isNotEmpty()) java.io.File(customPath)
                              else defaultBackupFolder(applicationContext)
                 if (!folder.exists()) return
-                folder.listFiles { f -> f.extension == "json" || f.extension == "csv" }
+                folder.listFiles { f -> isAppBackupFile(f.name) }
                     ?.sortedByDescending { it.lastModified() }
                     ?.drop(maxKeep)
                     ?.forEach { it.delete() }

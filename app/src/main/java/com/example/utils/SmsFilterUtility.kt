@@ -18,7 +18,11 @@ object SmsFilterUtility {
     )
 
     // 2. Strict exclusion keywords (including loan offers, credit line/load spam, and pre-approved/eligibility promos)
-    private val EXCLUSION_KEYWORDS = listOf("due", "emi", "loan", "otp", "mandate", "load", "eligibility", "apply", "approved")
+    // Matched as words, not as letters inside a longer one: "emi" is also in "premium", "load" in
+    // "download" and "due" in "residue", which dropped real payments mentioning those.
+    private val EXCLUSION_REGEX = Regex(
+        "\\b(?:(?:over)?dues?|emis?|\\w*loans?|otps?|\\w*mandates?|(?:pre|re|up)?load(?:s|ed|ing)?|eligibility|apply|\\w*approved)(?![a-z])"
+    )
 
     // 3. Accounts or card numbers typically show last 3 or 4 digits.
     // This matches:
@@ -36,11 +40,9 @@ object SmsFilterUtility {
         val lowerBody = cleanBody.lowercase()
 
         // A. Explicit ignore/exclusion check
-        for (ex in EXCLUSION_KEYWORDS) {
-            if (lowerBody.contains(ex)) {
-                Log.d(TAG, "Filtering: SMS rejected. Found ignored/excluded pattern: '$ex'")
-                return false
-            }
+        EXCLUSION_REGEX.find(lowerBody)?.let { excluded ->
+            Log.d(TAG, "Filtering: SMS rejected. Found ignored/excluded pattern: '${excluded.value}'")
+            return false
         }
 
         // B. Presence check of mandatory past-tense transactional keywords
