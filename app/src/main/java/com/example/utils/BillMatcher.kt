@@ -1,0 +1,89 @@
+package com.example.utils
+
+import com.example.data.RecurringTransaction
+import com.example.data.TransactionEntry
+import kotlin.math.abs
+
+/** Decides which recorded payment settles which Upcoming item. No storage and no Android, only the rules. */
+object BillMatcher {
+    const val DAY_MS = 24 * 60 * 60 * 1000L
+    const val SMS_BILL_NOTE = "From SMS"
+
+    /** A card bill comes out about 20 days before it's due. An earlier payment belongs to the bill before it. */
+    private const val CARD_DAYS_BEFORE = 21
+    private const val DAYS_AFTER_DUE = 10
+    private const val PAYEE_DAYS = 5
+    private const val WEEKLY_DAYS = 3
+    private const val CARD_PAYMENT_TITLE = "Credit Card Payment"
+
+    private val CARD_NOTE_REGEX = Regex("\\bCard ending ([0-9]{4})\\b")
+    private val HUB_NOTE_REGEX = Regex("\\bSI Hub ID ([A-Za-z0-9]+)")
+    private val CARD_BILL_PAYEE_REGEX = Regex("\\bcred\\b|\\bcred\\s*club|\\bbbps\\b|\\bbilldesk\\b|\\bcredit\\s*card\\b", RegexOption.IGNORE_CASE)
+
+    fun hubIdOf(item: RecurringTransaction): String? = HUB_NOTE_REGEX.find(item.note.orEmpty())?.groupValues?.get(1)
+
+    /** The card a bill from SMS is for. A mandate also names a card, but only as the one it's charged to. */
+    fun billedCardOf(item: RecurringTransaction): String? =
+        if (item.note?.startsWith(SMS_BILL_NOTE) == true) CARD_NOTE_REGEX.find(item.note)?.groupValues?.get(1) else null
+
+    fun txKey(tx: TransactionEntry): String = "${tx.amount}|${tx.timestamp}"
+
+    fun sameAmount(a: Double, b: Double) = abs(a - b) < 0.01
+
+    fun isWithinCardWindow(timestamp: Long, due: Long): Boolean =
+        UpcomingSchedule.daysUntil(due, timestamp) in -DAYS_AFTER_DUE..CARD_DAYS_BEFORE
+
+    /** Whether two payee names are the same business: "Anthropic" and "Anthropicclaudesub". */
+    fun samePayee(a: String, b: String): Boolean {
+        val x = a.lowercase().filter { it.isLetterOrDigit() }
+        val y = b.lowercase().filter { it.isLetterOrDigit() }
+        return minOf(x.length, y.length) >= 4 && (x.contains(y) || y.contains(x))
+    }
+
+    /** A payment to the credit card [cardAccount], recorded as such or already merged into a transfer. */
+    fun isPaymentToCard(tx: TransactionEntry, cardAccount: String): Boolean = when (tx.type) {
+        "INCOME" -> tx.title == CARD_PAYMENT_TITLE && tx.getAccountName() == cardAccount
+        "TRANSFER" -> tx.note?.contains("[To: $cardAccount]") == true
+        else -> false
+    }
+
+    /** True when [tx] certainly settles [item]'s occurrence due on [due]. */
+    fun settles(tx: TransactionEntry, item: RecurringTransaction, due: Long, cardAccount: String?): Boolean {
+        val days = UpcomingSchedule.daysUntil(due, tx.timestamp) // positive = paid before the due date
+        val weekly = item.frequency == "WEEKLY"
+        val hubId = hubIdOf(item)
+        if (hubId != null && tx.type == "EXPENSE" && tx.smsBody?.contains(hubId) == true) {
+            return if (weekly) abs(days) <= WEEKLY_DAYS else days in -DAYS_AFTER_DUE..PAYEE_DAYS
+        }
+        if (!sameAmount(tx.amount, item.amount)) return false
+        if (billedCardOf(item) != null) return cardAccount != null && isPaymentToCard(tx, cardAccount) && isWithinCardWindow(tx.timestamp, due)
+        return tx.type == item.type && samePayee(tx.title, item.title) && abs(days) <= (if (weekly) WEEKLY_DAYS else PAYEE_DAYS)
+    }
+
+    /** True when [tx] paid the right card in the right period but not the billed amount, e.g. the minimum due. */
+    fun mightSettle(tx: TransactionEntry, item: RecurringTransaction, due: Long, cardAccount: String?): Boolean =
+        billedCardOf(item) != null && cardAccount != null && isPaymentToCard(tx, cardAccount) && isWithinCardWindow(tx.timestamp, due) &&
+            !sameAmount(tx.amount, item.amount)
+
+    /** The one bank debit behind the card payment [income], or null when there's none or more than one could be it. */
+    fun debitBehindCardPayment(income: TransactionEntry, lastFour: String?, others: List<TransactionEntry>, creditCards: Set<String>): TransactionEntry? =
+        others.filter { tx ->
+            tx.type == "EXPENSE" && sameAmount(tx.amount, income.amount) && abs(tx.timestamp - income.timestamp) <= 3 * DAY_MS &&
+                tx.getAccountName() !in creditCards && run {
+                    val text = "${tx.title} ${tx.smsBody.orEmpty()}"
+                    CARD_BILL_PAYEE_REGEX.containsMatchIn(text) || (lastFour != null && Regex("(?<![0-9])$lastFour(?![0-9])").containsMatchIn(text))
+                }
+        }.singleOrNull()
+
+    /** [debit] turned into a transfer to [income]'s card. The tag keeps the card's SMS from being imported again by a rescan. */
+    fun asCardTransfer(debit: TransactionEntry, income: TransactionEntry): TransactionEntry {
+        val note = if (debit.note?.contains("[Acc: ") == true) debit.note else "${debit.note.orEmpty()}[Acc: ${debit.getAccountName()}]"
+        return debit.copy(
+            type = "TRANSFER",
+            category = "TRANSFER",
+            note = "$note[To: ${income.getAccountName()}][T:A][IncRef: $CARD_PAYMENT_REF${income.timestamp}]"
+        )
+    }
+
+    const val CARD_PAYMENT_REF = "CCP"
+}

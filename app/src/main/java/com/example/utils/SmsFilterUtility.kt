@@ -49,6 +49,14 @@ object SmsFilterUtility {
         "(?i)(?:a/c|\\bac\\b|acct|acc|account|card|ending in|ending with|ending at|ending|ended with|ended|vpa|xx|\\*+|-|no\\.?)\\s*(?:no\\.?\\s*)?([xX*]*\\d{3,4})\\b"
     )
 
+    /** The word that makes the filter reject [body], or null when there's none. */
+    fun exclusionWordIn(body: String): String? {
+        val lowerBody = body.replace("\\s+".toRegex(), " ").trim().lowercase()
+        // "mandate" and the "TnC apply" footer don't count in the SMS of a completed e-mandate charge.
+        val exclusionText = if (isCompletedMandateCharge(lowerBody)) MANDATE_WORDING_REGEX.replace(lowerBody, " ") else lowerBody
+        return EXCLUSION_REGEX.find(exclusionText)?.value
+    }
+
     /**
      * Strictly validates whether an SMS body represents a valid transaction message.
      */
@@ -57,9 +65,8 @@ object SmsFilterUtility {
         val lowerBody = cleanBody.lowercase()
 
         // A. Explicit ignore/exclusion check
-        val exclusionText = if (isCompletedMandateCharge(lowerBody)) MANDATE_WORDING_REGEX.replace(lowerBody, " ") else lowerBody
-        EXCLUSION_REGEX.find(exclusionText)?.let { excluded ->
-            Log.d(TAG, "Filtering: SMS rejected. Found ignored/excluded pattern: '${excluded.value}'")
+        exclusionWordIn(body)?.let { excluded ->
+            Log.d(TAG, "Filtering: SMS rejected. Found ignored/excluded pattern: '$excluded'")
             return false
         }
 

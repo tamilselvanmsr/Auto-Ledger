@@ -5,6 +5,8 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
+        <!-- Skipped SMS stay on the phone (see SkippedSms). -->
+        <exclude domain="sharedpref" path="skipped_sms.xml"/>
         <!-- TODO: Use <include> and <exclude> to control what is backed up.
         <include .../>
         <exclude .../>

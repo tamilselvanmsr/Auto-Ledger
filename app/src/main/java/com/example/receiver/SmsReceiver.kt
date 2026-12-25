@@ -10,7 +10,8 @@ import android.widget.Toast
 import com.example.data.Account
 import com.example.data.FinanceDatabase
 import com.example.data.TransactionEntry
-import com.example.utils.MandateImport
+import com.example.utils.BillAutomation
+import com.example.utils.IncomingSms
 import com.example.utils.SmsParser
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isDuplicateImportedTransaction
@@ -62,6 +63,7 @@ class SmsReceiver : BroadcastReceiver() {
             CoroutineScope(Dispatchers.IO).launch {
                 try {
                     importSms(appContext, body, sender, timestampMillis)
+                    updateUpcoming(appContext, body, sender, timestampMillis)
                 } catch (e: Exception) {
                     Log.e("SmsReceiver", "Importing an incoming SMS failed: ${e.message}", e)
                 } finally {
@@ -73,16 +75,20 @@ class SmsReceiver : BroadcastReceiver() {
         }
     }
 
+    /** Bills, e-mandates and card payments in this SMS, and any Upcoming item the new record settles. */
+    private suspend fun updateUpcoming(context: Context, body: String, sender: String, timestampMillis: Long) {
+        val sms = IncomingSms(body, sender, timestampMillis, parsed = SmsParser.parseOffline(body, sender, timestampMillis) != null)
+        val dao = FinanceDatabase.getDatabase(context).financeDao()
+        val result = BillAutomation.process(context, dao, listOf(sms), since = timestampMillis - 4 * 24 * 60 * 60 * 1000L)
+        result.imported.forEach { saveReceiverFingerprint(context, "${it.title}|${it.amount}|${it.type}|${it.timestamp}") }
+        result.messages.forEach { (title, message) -> appendPersistedNotification(context, title, message) }
+        result.messages.lastOrNull()?.let { (title, message) ->
+            withContext(Dispatchers.Main) { Toast.makeText(context, "$title: $message", Toast.LENGTH_LONG).show() }
+        }
+    }
+
     /** Parses one incoming SMS and stores the transaction, transfer or balance snapshot it reports. */
     private suspend fun importSms(context: Context, body: String, sender: String, timestampMillis: Long) {
-        // A newly registered e-mandate is a future bill, not a transaction: it goes to Upcoming.
-        MandateImport.importIfMandate(context, FinanceDatabase.getDatabase(context).financeDao(), body, sender, timestampMillis)?.let { bill ->
-            appendPersistedNotification(context, "Added to Upcoming", "${bill.title}: \u20b9${"%.2f".format(bill.amount)}, from its e-mandate SMS.")
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, "AutoLedger: ${bill.title} added to Upcoming", Toast.LENGTH_LONG).show()
-            }
-            return
-        }
         val parsed = SmsParser.parseOffline(body, sender, timestampMillis)
         if (parsed != null) {
             val db = FinanceDatabase.getDatabase(context.applicationContext)

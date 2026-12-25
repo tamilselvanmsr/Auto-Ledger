@@ -49,7 +49,7 @@ object UpcomingReminders {
     const val LEAD_DAYS = 3
     // "_v2" because Android keeps a channel's importance once it exists: the first one was DEFAULT
     // (no pop-up, no vibration), so it's replaced the same way Budget Alerts and Backup Status were.
-    private const val CHANNEL_ID = "upcoming_reminders_v2"
+    internal const val CHANNEL_ID = "upcoming_reminders_v2"
     private const val OLD_CHANNEL_ID = "upcoming_reminders"
     private const val GROUP_KEY = "upcoming_reminders"
     private const val SUMMARY_ID = 72_000
@@ -208,7 +208,7 @@ object UpcomingReminders {
         )
     }
 
-    private fun openUpcomingIntent(context: Context): PendingIntent {
+    internal fun openUpcomingIntent(context: Context): PendingIntent {
         val intent = Intent(context, com.example.MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(com.example.MainActivity.EXTRA_DEEPLINK_TARGET, "upcoming")

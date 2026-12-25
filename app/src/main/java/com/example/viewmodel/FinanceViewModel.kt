@@ -32,7 +32,10 @@ import com.example.utils.smsDisplayBankName
 import com.example.utils.SmsCardKind
 import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
-import com.example.utils.MandateImport
+import com.example.utils.BillAutomation
+import com.example.utils.IncomingSms
+import com.example.utils.SkippedSms
+import com.example.utils.SkippedSmsEntry
 import com.example.utils.SmsParser
 import com.example.utils.isDuplicateImportedTransaction
 import com.example.utils.MerchantCategoryRule
@@ -1570,6 +1573,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     /** Rolls the item back one occurrence (so it's due again) and drops the Completed entry. */
     fun undoUpcomingDone(entry: UpcomingDoneEntry) {
         viewModelScope.launch {
+            entry.paidBy?.let { BillAutomation.reject(getApplication(), entry.title, entry.dueDate, it) }   // or it'd be marked again
             val item = UpcomingSchedule.undoableItem(entry, repository.getAllRecurringTransactionsSync())
             if (item != null) {
                 repository.updateRecurringTransaction(item.copy(lastExecutedDate = UpcomingSchedule.previousDue(item, entry.dueDate)))
@@ -2059,7 +2063,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _merchantCategoryRules.value = emptyList()
         saveMerchantCategoryRules(emptyList())
         saveUpcomingHistory(emptyList())
-        prefs.edit().remove(MandateImport.IMPORTED_PREF_KEY).apply()
+        BillAutomation.reset(getApplication())
     }
 
     /** Reads a backup from a URI with completion callback (SAF-based restore). Auto-detects JSON vs CSV. */
@@ -2451,6 +2455,61 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         return false
     }
 
+    /** Tells the user what BillAutomation changed: one entry each, or a single list after a big scan. */
+    private suspend fun reportUpcomingChanges(result: com.example.utils.BillAutomationResult) {
+        val messages = result.messages
+        if (messages.isEmpty()) return
+        if (messages.size <= 3) {
+            messages.forEach { (title, message) -> addNotification(title, message) }
+        } else {
+            val more = if (messages.size > 15) "\n…and ${messages.size - 15} more" else ""
+            addNotification("Bills updated from SMS", messages.take(15).joinToString("\n") { (title, message) -> "$title: $message" } + more)
+        }
+        _toastMessage.emit(if (messages.size == 1) "${messages[0].first}: ${messages[0].second}" else "${messages.size} bill updates. See Notifications.")
+    }
+
+    // ── Skipped SMS (payment-like messages the import left out) ───────────────
+    val skippedSms: StateFlow<List<SkippedSmsEntry>> = SkippedSms.entries
+
+    fun loadSkippedSms() {
+        viewModelScope.launch(Dispatchers.IO) { SkippedSms.load(getApplication()) }
+    }
+
+    fun ignoreSkippedSms(entry: SkippedSmsEntry) {
+        viewModelScope.launch(Dispatchers.IO) { SkippedSms.dismiss(getApplication(), entry) }
+    }
+
+    /** What importing [entry] would record, to show before the user confirms it. */
+    fun previewSkippedSms(entry: SkippedSmsEntry) = SmsParser.parseSkipped(entry.body, entry.sender, entry.timestamp)
+
+    fun importSkippedSms(entry: SkippedSmsEntry, accountName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val parsed = previewSkippedSms(entry)
+            if (parsed == null) {
+                _toastMessage.emit("No amount found in this SMS")
+                return@launch
+            }
+            if (db.financeDao().countTransactionsWithSmsBody(entry.body) == 0) {
+                DemoData.clearIfActive(getApplication(), db.financeDao())
+                val tx = TransactionEntry(
+                    title = parsed.title,
+                    amount = parsed.amount,
+                    category = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name,
+                    type = parsed.type,
+                    smsSender = entry.sender,
+                    smsBody = entry.body,
+                    timestamp = parsed.parsedTimestamp ?: entry.timestamp,
+                    note = "[Acc: $accountName]"
+                )
+                repository.insertTransaction(tx)
+                adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
+                _toastMessage.emit("Imported: ${tx.title}")
+                reportUpcomingChanges(BillAutomation.process(getApplication(), db.financeDao(), emptyList(), since = tx.timestamp - 4 * 24 * 60 * 60 * 1000L))
+            }
+            SkippedSms.dismiss(getApplication(), entry)
+        }
+    }
+
     fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3) {
         if (!proAllowsSmsScan()) return
         viewModelScope.launch(Dispatchers.IO) {
@@ -2481,7 +2540,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 // From the database, not the screens' flow, which may be empty (just opened) or still hold the samples cleared above.
                 val projectedTransactions = repository.getAllTransactionsOnce().toMutableList()
                 val duplicateIndex = TransactionDuplicateIndex(projectedTransactions)
-                var upcomingAdded = 0   // bills from e-mandate registration SMS
+                val billSms = mutableListOf<IncomingSms>()   // for BillAutomation, once the transactions are in
                 // Bug 2: clear stale cache so deleted accounts can be recreated
                 createdAccountsCache.clear()
                 if (cursor != null) {
@@ -2510,9 +2569,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
                     for ((body, sender, smsDate) in allRawSms) {
                         val parsed = SmsParser.parseOffline(body, sender, smsDate)
-                        if (parsed == null && MandateImport.importIfMandate(getApplication(), db.financeDao(), body, sender, smsDate) != null) {
-                            upcomingAdded++
-                        }
+                        billSms.add(IncomingSms(body, sender, smsDate, parsed = parsed != null))
                         if (parsed != null) {
                             val targetTime = parsed.parsedTimestamp ?: smsDate
 
@@ -2772,19 +2829,20 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
 
+                val upcoming = BillAutomation.process(getApplication(), db.financeDao(), billSms, since = cutoffTime)
+                upcoming.imported.forEach { newImportedFingerprints.add("${it.title}|${it.amount}|${it.type}|${it.timestamp}") }
+                matchedCount += upcoming.imported.size
+
                 if (newImportedFingerprints.isNotEmpty()) {
                     _recentlyImportedFingerprints.value = newImportedFingerprints
                 }
                 if (matchedCount > 0) {
                     _toastMessage.emit("Successfully imported $matchedCount transactions from your Inbox!")
                     addNotification("SMS Import", "Imported $matchedCount new transaction(s) from your Inbox.")
-                } else if (upcomingAdded == 0) {
+                } else if (upcoming.messages.isEmpty()) {
                     _toastMessage.emit("Scan complete. No new transaction messages found.")
                 }
-                if (upcomingAdded > 0) {
-                    _toastMessage.emit("Added $upcomingAdded e-mandate bill(s) to Upcoming")
-                    addNotification("Added to Upcoming", "Added $upcomingAdded bill(s) from e-mandate SMS in your Inbox.")
-                }
+                reportUpcomingChanges(upcoming)
                 cleanupEmptyDefaultAccounts()
             } catch (e: Exception) {
                 Log.e(TAG, "SMS scan failed: ${e.message}", e)

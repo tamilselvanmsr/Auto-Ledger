@@ -9860,6 +9860,101 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
 private const val SMS_SCAN_SCANNER_ITEM = 0
 private const val SMS_SCAN_MERCHANT_RULES_ITEM = 2
 
+/** Payment-like SMS the import left out, with the reason, so the user can import or ignore each one. */
+@Composable
+private fun SkippedSmsCard(viewModel: FinanceViewModel, entries: List<com.example.utils.SkippedSmsEntry>) {
+    val c = LocalAppColors.current
+    var expanded by remember { mutableStateOf(false) }
+    var importing by remember { mutableStateOf<com.example.utils.SkippedSmsEntry?>(null) }
+    val dateFormat = remember { SimpleDateFormat("d MMM", Locale.getDefault()) }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = c.cardBg),
+        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Skipped SMS (${entries.size})", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text)
+            Text("These look like payments but weren't imported. They stay on this phone.", fontSize = 11.sp, color = c.textSecondary)
+            entries.take(if (expanded) entries.size else 3).forEachIndexed { index, entry ->
+                if (index > 0) HorizontalDivider(color = c.divider)
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("${entry.sender} · ${dateFormat.format(Date(entry.timestamp))}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = c.text)
+                    Text(entry.body, fontSize = 12.sp, color = c.textSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text("Reason: ${entry.reason}", fontSize = 11.sp, color = c.textTertiary)
+                    Row {
+                        TextButton(onClick = { importing = entry }) { Text("Import", color = c.accent, fontWeight = FontWeight.Bold) }
+                        TextButton(onClick = { viewModel.ignoreSkippedSms(entry) }) { Text("Ignore", color = c.textSecondary) }
+                    }
+                }
+            }
+            if (entries.size > 3) {
+                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Show fewer" else "Show all ${entries.size}", color = c.accent) }
+            }
+        }
+    }
+    importing?.let { entry -> SkippedSmsImportDialog(viewModel, entry, onDismiss = { importing = null }) }
+}
+
+/** Shows what a skipped SMS would record and asks which account it belongs to. */
+@Composable
+private fun SkippedSmsImportDialog(viewModel: FinanceViewModel, entry: com.example.utils.SkippedSmsEntry, onDismiss: () -> Unit) {
+    val c = LocalAppColors.current
+    val accounts by viewModel.allAccounts.collectAsStateWithLifecycle()
+    val decimals by viewModel.accountAmountDecimals.collectAsStateWithLifecycle()
+    val indianFormat by viewModel.useIndianNumberFormat.collectAsStateWithLifecycle()
+    val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
+    val parsed = remember(entry) { viewModel.previewSkippedSms(entry) }
+    // Preselected only when the SMS itself names the account.
+    var account by remember(entry, accounts) {
+        mutableStateOf(parsed?.accountRef?.let { ref -> accounts.singleOrNull { it.lastFour == ref } }?.name)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.dialogOutline(c),
+        containerColor = c.dialogBg,
+        title = { Text("Import this SMS?", fontWeight = FontWeight.Bold, color = c.text) },
+        text = {
+            Column(modifier = Modifier.heightIn(max = 380.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (parsed == null) {
+                    Text("No amount was found in this SMS, so it can't be imported.", fontSize = 13.sp, color = c.textSecondary)
+                } else {
+                    val isIncome = parsed.type == "INCOME"
+                    Text(parsed.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text)
+                    AmountText(
+                        (if (isIncome) "+" else "-") + decFormat.format(parsed.amount),
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 20.sp,
+                        color = if (isIncome) c.income else c.expense
+                    )
+                    Text("Which account is it for?", fontSize = 12.sp, color = c.textSecondary)
+                    accounts.forEach { option ->
+                        val selected = option.name == account
+                        Text(
+                            option.name,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            color = if (selected) c.bg else c.text,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (selected) c.accent else c.text.copy(alpha = 0.06f))
+                                .clickable { account = option.name }
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = parsed != null && account != null,
+                onClick = { account?.let { viewModel.importSkippedSms(entry, it) }; onDismiss() }
+            ) { Text("Import", fontWeight = FontWeight.Bold) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = c.textSecondary) } }
+    )
+}
+
 /** SMS Scan tab — 100% on-device SMS parser for auto-tracking transactions.
  * Never uploads data; reads only verified bank/fintech SMS formats (-S/-T suffix).
  * Features:
@@ -9902,6 +9997,8 @@ fun AutoScanHubScreen(
     val smsScanMonthsBack by viewModel.smsScanMonthsBack.collectAsStateWithLifecycle()
     val isSmsParsing by viewModel.isSmsParsing.collectAsStateWithLifecycle()
     val isWalletPfScanning by viewModel.isWalletPfScanning.collectAsStateWithLifecycle()
+    val skippedSms by viewModel.skippedSms.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { viewModel.loadSkippedSms() }
     var hasReadSmsPermission by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED)
     }
@@ -10877,6 +10974,10 @@ fun AutoScanHubScreen(
                 }
             }
             } // end ProGate (merchant rules)
+        }
+
+        if (skippedSms.isNotEmpty()) item(key = "skipped-sms") {
+            SkippedSmsCard(viewModel = viewModel, entries = skippedSms)
         }
 
         // Parser exclusion rules reference card
@@ -15656,6 +15757,9 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                                             decFormat = decFormat,
                                             customCats = customCats,
                                             todayStart = todayStart,
+                                            // Right on the row for what was marked from an SMS; for the rest it's in the dialog.
+                                            onUndo = row.entry?.takeIf { it.paidBy != null && UpcomingSchedule.undoableItem(it, items) != null }
+                                                ?.let { entry -> { viewModel.undoUpcomingDone(entry) } },
                                             onClick = {
                                                 if (row.entry != null) actionEntry = row.entry else actionItem = row.item
                                             }
@@ -15816,6 +15920,7 @@ private fun UpcomingRow(
     decFormat: DecimalFormat,
     customCats: List<CustomCategory>,
     todayStart: Long,
+    onUndo: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
     val c = LocalAppColors.current
@@ -15832,7 +15937,12 @@ private fun UpcomingRow(
         row.due < dayAfterStart -> "Tomorrow"
         else -> upcomingDayLabel(row.due)
     }
-    val status = if (completed) (if (isIncome) "Received · " else "Paid · ") else ""
+    val status = when {
+        !completed -> ""
+        row.entry?.paidBy != null -> if (isIncome) "Received automatically · " else "Paid automatically · "
+        else -> if (isIncome) "Received · " else "Paid · "
+    }
+    val fromSms = row.item?.note?.let { it.startsWith(com.example.utils.BillMatcher.SMS_BILL_NOTE) || it.contains("SI Hub ID ") } == true
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -15851,7 +15961,7 @@ private fun UpcomingRow(
             Text(row.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(2.dp))
             Text(
-                status + upcomingRepeatLabel(row.frequency) + " · " + cat.displayName,
+                status + (if (fromSms) "From SMS · " else "") + upcomingRepeatLabel(row.frequency) + " · " + cat.displayName,
                 fontSize = 11.sp,
                 color = c.textTertiary,
                 maxLines = 1,
@@ -15874,6 +15984,15 @@ private fun UpcomingRow(
                 color = if (overdue) c.expense else c.textTertiary,
                 fontWeight = if (overdue) FontWeight.Bold else FontWeight.Normal
             )
+            if (onUndo != null) {
+                Text(
+                    "Undo",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = c.accent,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(onClick = onUndo).padding(horizontal = 6.dp, vertical = 4.dp)
+                )
+            }
         }
     }
 }

@@ -150,6 +150,12 @@ fun isDuplicateImportedTransaction(
     //      c) exact account name string  — legacy fallback
     //    Guard: only apply for SMS-auto-detected transfers ([T:A] in note or live smsBody).
     if (incomingType == "INCOME" && existing.type == "TRANSFER") {
+        // A card payment merged with its bank debit, which may be days apart: the card SMS's own time is in the tag.
+        val cardPaymentTime = incRefFromNote(existing.note)?.takeIf { it.startsWith(BillMatcher.CARD_PAYMENT_REF) }
+            ?.removePrefix(BillMatcher.CARD_PAYMENT_REF)?.toLongOrNull()
+        if (cardPaymentTime != null && existing.amount == incomingAmount && existing.note?.contains("[To: $incomingAccountName]") == true &&
+            abs(cardPaymentTime - incomingTimestamp) < CROSS_BANK_TRANSFER_WINDOW_MS) return true
+
         val isAutoTransfer = existing.smsBody != null ||
             existing.note?.contains("[T:A]") == true
         if (isAutoTransfer && existing.amount == incomingAmount &&

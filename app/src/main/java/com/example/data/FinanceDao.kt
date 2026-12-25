@@ -96,6 +96,16 @@ interface FinanceDao {
         return true
     }
 
+    @Query("SELECT * FROM transactions WHERE timestamp BETWEEN :startTime AND :endTime")
+    suspend fun getTransactionsBetween(startTime: Long, endTime: Long): List<TransactionEntry>
+
+    /** Stores [transfer] over the debit it was made from, and drops the other half of the pair, in one go. */
+    @Transaction
+    suspend fun replaceWithTransfer(transfer: TransactionEntry, otherId: Int) {
+        updateTransaction(transfer)
+        deleteTransactionById(otherId)
+    }
+
     @Query("SELECT COUNT(*) FROM transactions WHERE note LIKE '%[Acc: ' || :accountName || ']%'")
     suspend fun countTransactionsForAccount(accountName: String): Int
     // Budgets

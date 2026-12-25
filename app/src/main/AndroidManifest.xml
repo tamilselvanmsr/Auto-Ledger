@@ -49,6 +49,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- "Mark paid" and "Not this" on the "Is this bill paid?" notification. -->
+        <receiver
+            android:name="com.example.utils.BillActionReceiver"
+            android:exported="false" />
+
         <!-- Daily 9 AM Upcoming reminders: runs the alarm and re-arms it after a reboot, a clock or
              time zone change, an app update or a change in exact-alarm access. Not exported; these
              broadcasts all come from the system. -->

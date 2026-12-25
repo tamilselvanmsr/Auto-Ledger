@@ -1,6 +1,6 @@
 # AutoLedger
 
-**Version 2.56** · Android · Jetpack Compose
+**Version 2.57** · Android · Jetpack Compose
 
 AutoLedger is an on-device personal finance app that turns bank, card and wallet SMS messages into organized transactions. It combines automatic SMS tracking with
 budgets, account balances, recurring bills and income, charts, exports and local backups.
@@ -45,7 +45,10 @@ The app uses a clean, Compose-based interface with wallet summaries, period filt
 - Scan the device SMS inbox for bank, UPI and wallet transactions
 - Parse messages entirely on-device
 - Review and classify transactions
-- Add newly registered card e-mandates to upcoming bills
+- Add card bills, other bills and newly registered e-mandates to Upcoming from their SMS
+- Mark upcoming bills as paid when their payment is recorded, with undo
+- Merge a credit card payment with the bank debit behind it into one transfer
+- Review payment-like SMS that were skipped, and import or ignore them
 - Add custom parser rules and keyword exclusions
 - Use merchant-to-category rules
 - Block unwanted senders or accounts

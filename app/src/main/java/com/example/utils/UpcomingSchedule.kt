@@ -150,7 +150,8 @@ object UpcomingSchedule {
                 category = o.optString("category", "OTHERS"),
                 frequency = o.optString("frequency", ONCE),
                 dueDate = o.optLong("dueDate"),
-                doneAt = o.optLong("doneAt")
+                doneAt = o.optLong("doneAt"),
+                paidBy = if (o.isNull("paidBy")) null else o.optString("paidBy").ifBlank { null }
             )
         }
     } catch (e: Exception) {
@@ -163,6 +164,7 @@ object UpcomingSchedule {
                 put("id", e.id); put("itemId", e.itemId); put("title", e.title); put("amount", e.amount)
                 put("type", e.type); put("category", e.category); put("frequency", e.frequency)
                 put("dueDate", e.dueDate); put("doneAt", e.doneAt)
+                e.paidBy?.let { put("paidBy", it) }
             })
         }
     }.toString()
@@ -179,5 +181,6 @@ data class UpcomingDoneEntry(
     val category: String,
     val frequency: String,
     val dueDate: Long,
-    val doneAt: Long
+    val doneAt: Long,
+    val paidBy: String? = null // the payment that settled it (BillMatcher.txKey) when it was marked from an SMS
 )
