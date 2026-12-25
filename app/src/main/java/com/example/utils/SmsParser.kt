@@ -1030,11 +1030,11 @@ object SmsParser {
         for (patStr in patterns) {
             val pattern = Pattern.compile(patStr, Pattern.CASE_INSENSITIVE)
             val matcher = pattern.matcher(body)
-            if (matcher.find()) {
-                val ref = matcher.group(1)
-                if (ref != null && ref.trim().isNotEmpty() && ref.trim().length >= 3) {
-                    return ref.trim()
-                }
+            while (matcher.find()) {
+                // A real reference has digits; without that check "txn from ..." gave the reference "from",
+                // and two different payments worded alike were taken for the same one.
+                val ref = matcher.group(1)?.trim() ?: continue
+                if (ref.length >= 3 && ref.any { it.isDigit() }) return ref
             }
         }
         return null

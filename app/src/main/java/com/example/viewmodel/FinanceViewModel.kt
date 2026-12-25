@@ -22,6 +22,11 @@ import com.example.utils.defaultBackupFolder
 import com.example.utils.moveBackupsFromOldDefaultFolder
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isSmsTrackingBlocked
+import com.example.utils.matchesSmsBlocklist
+import com.example.utils.accountFromBackupJson
+import com.example.utils.accountToBackupJson
+import com.example.utils.isAppBackupFile
+import com.example.utils.isCsvBackup
 import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
 import com.example.utils.SmsCardKind
@@ -209,7 +214,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun playOverdueReminderSound() = playChime(com.example.R.raw.upcoming_reminder)
     private val db = FinanceDatabase.getDatabase(application)
     private val repository = FinanceRepository(db.financeDao())
-    private val createdAccountsCache = mutableMapOf<String, String>()
+    private val createdAccountsCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     // State for filtering
     private val _selectedMonthYear = MutableStateFlow("")
@@ -264,6 +269,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         else         { updatedIds.remove(account.id); updatedNames.remove(account.name) }
         _blockedSmsAccountIds.value = updatedIds
         _blockedAccountNames.value  = updatedNames
+        createdAccountsCache.clear() // or an account name cached before the block would still be imported to
         prefs.edit()
             .putStringSet("blocked_sms_account_ids", updatedIds)
             .putStringSet("blocked_account_names", updatedNames)
@@ -652,6 +658,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun addSmsBlocklistPattern(pattern: String) {
         val updated = _smsBlocklistPatterns.value.toMutableSet().also { it.add(pattern.trim()) }
         _smsBlocklistPatterns.value = updated
+        createdAccountsCache.clear()
         prefs.edit().putStringSet("sms_blocklist_patterns", updated).apply()
     }
     fun removeSmsBlocklistPattern(pattern: String) {
@@ -660,17 +667,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putStringSet("sms_blocklist_patterns", updated).apply()
     }
     fun matchesSmsBlocklistPattern(ref: String): Boolean {
-        val lower = ref.lowercase().trim()
-        return _smsBlocklistPatterns.value.any { pat ->
-            val p = pat.lowercase().trim()
-            when {
-                p.startsWith("*") && p.endsWith("*") && p.length > 2 -> lower.contains(p.substring(1, p.length - 1))
-                p.startsWith("*") -> lower.endsWith(p.substring(1))
-                p.endsWith("*") -> lower.startsWith(p.dropLast(1))
-                else -> lower.contains(p)
-            }
-        }
+        return matchesSmsBlocklist(ref, _smsBlocklistPatterns.value)
     }
+
+    /** Whether the user has turned off SMS imports for [account], by account or with the SMS blocklist. */
+    private fun isSmsImportBlocked(account: Account, sender: String): Boolean =
+        isSmsTrackingBlocked(account, blockedSmsAccountIds.value) ||
+            matchesSmsBlocklistPattern(account.name) || matchesSmsBlocklistPattern(sender)
+
     fun deleteTransactionsMatchingBlocklist() {
         viewModelScope.launch {
             var n = 0
@@ -1224,6 +1228,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun updateAccount(account: Account, previousAccount: Account? = null) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.updateAccount(account)
+            createdAccountsCache.clear() // it may hold the old name
             _toastMessage.emit("Account configurations updated.")
             val changes = if (previousAccount != null) {
                 buildList {
@@ -1310,7 +1315,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val existing = repository.allAccounts.first().find { it.name.equals(walletDisplayName, ignoreCase = true) }
             if (existing != null && (isSmsTrackingBlocked(existing, blockedSmsAccountIds.value) || matchesSmsBlocklistPattern(existing.name))) {
                 Log.d(TAG, "ensureAccountExists: import blocked for existing $walletDisplayName")
-                createdAccountsCache[last4Ref] = walletDisplayName; return null
+                return null   // not cached: a cached name would let this account's next SMS through
             }
             val name = existing?.name ?: run {
                 repository.insertAccount(Account(name = walletDisplayName, balance = 0.0, type = "WALLET", lastFour = null))
@@ -1341,8 +1346,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 matchesSmsBlocklistPattern(match.name) ||
                 matchesSmsBlocklistPattern(senderHeader ?: "")) {
                 Log.d(TAG, "ensureAccountExists: import blocked for existing account — ${match.name}")
-                createdAccountsCache[last4Ref] = match.name
-                return null
+                return null   // not cached: a cached name would let this account's next SMS through
             }
             createdAccountsCache[last4Ref] = match.name
             return match.name
@@ -1887,19 +1891,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
                 // Build JSON payload
                 val accArray = JSONArray()
-                for (acc in allAccounts.value) {
-                    accArray.put(JSONObject().apply {
-                        put("name", acc.name)
-                        put("type", acc.type)
-                        put("lastFour", acc.lastFour ?: JSONObject.NULL)
-                        put("creditLimit", acc.creditLimit)
-                        put("availableLimit", acc.availableLimit)
-                        put("sharedLimitGroupId", acc.sharedLimitGroupId ?: JSONObject.NULL)
-                        put("balance", acc.balance)
-                    })
-                }
+                // Read from the database: the screens' flows are still empty right after the app starts.
+                for (acc in repository.getAllAccountsOnce()) accArray.put(accountToBackupJson(acc))
                 val txArray = JSONArray()
-                for (tx in allTransactions.value) {
+                for (tx in repository.getAllTransactionsOnce()) {
                     txArray.put(JSONObject().apply {
                         put("title", tx.title)
                         put("amount", tx.amount)
@@ -1921,7 +1916,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     })
                 }
                 val ccArray = JSONArray()
-                for (cc in allCustomCategories.value) {
+                for (cc in repository.getAllCustomCategoriesOnce()) {
                     ccArray.put(JSONObject().apply {
                         put("name", cc.name)
                         put("iconName", cc.iconName)
@@ -2017,7 +2012,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val treeUri = android.net.Uri.parse(customPath)
                 val docFolder = DocumentFile.fromTreeUri(getApplication(), treeUri) ?: return
                 val toDelete = docFolder.listFiles()
-                    .filter { it.name?.endsWith(".json") == true || it.name?.endsWith(".csv") == true }
+                    .filter { isAppBackupFile(it.name) }
                     .sortedByDescending { it.lastModified() }
                     .drop(maxKeep)
                 toDelete.forEach { it.delete() }
@@ -2027,7 +2022,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         } else {
             val folder = getBackupFolder(false, "")
             if (!folder.exists()) return
-            folder.listFiles { f -> f.extension == "json" || f.extension == "csv" }
+            folder.listFiles { f -> isAppBackupFile(f.name) }
                 ?.sortedByDescending { it.lastModified() }
                 ?.drop(maxKeep)
                 ?.forEach { it.delete() }
@@ -2039,33 +2034,30 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val content: String = if (item.contentUri != null) {
                     getApplication<Application>().contentResolver.openInputStream(item.contentUri)
-                        ?.bufferedReader()?.readText() ?: ""
+                        ?.use { it.bufferedReader().readText() } ?: ""
                 } else {
                     item.file?.readText() ?: ""
                 }
-                if (cleanRestore) {
-                    repository.clearTransactions()
-                    repository.clearBudgets()
-                    repository.clearAccounts()
-                    repository.clearCustomCategories()
-                    createdAccountsCache.clear()
-                    // Also clear merchant rules on clean restore
-                    _merchantCategoryRules.value = emptyList()
-                    saveMerchantCategoryRules(emptyList())
-                    // ...and Upcoming items + their Completed history
-                    repository.clearRecurringTransactions()
-                    saveUpcomingHistory(emptyList())
-                }
+                // A clean restore wipes the current data only once the backup has been read in full.
                 if (content.trimStart().startsWith("{")) {
-                    restoreFromJsonContent(content, onComplete)
+                    restoreFromJsonContent(content, cleanRestore, onComplete)
                 } else {
-                    restoreFromCsvLines(content.lineSequence(), onComplete)
+                    restoreFromCsvLines(content.lineSequence(), cleanRestore, onComplete)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "executeRestore failed: ${e.message}", e)
                 withContext(Dispatchers.Main) { onComplete(false, e.message) }
             }
         }
+    }
+
+    /** The settings kept outside the database that a clean restore replaces too: Merchant → Category
+     *  rules and Upcoming's Completed history. */
+    private fun clearSettingsForCleanRestore() {
+        createdAccountsCache.clear()
+        _merchantCategoryRules.value = emptyList()
+        saveMerchantCategoryRules(emptyList())
+        saveUpcomingHistory(emptyList())
     }
 
     /** Reads a backup from a URI with completion callback (SAF-based restore). Auto-detects JSON vs CSV. */
@@ -2075,9 +2067,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val content = context.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
                     ?: run { withContext(Dispatchers.Main) { onComplete(false, "Could not open file") }; return@launch }
                 if (content.trimStart().startsWith("{")) {
-                    restoreFromJsonContent(content, onComplete)
+                    restoreFromJsonContent(content, cleanRestore = false, onComplete = onComplete)
                 } else {
-                    restoreFromCsvLines(content.lineSequence(), onComplete)
+                    restoreFromCsvLines(content.lineSequence(), cleanRestore = false, onComplete = onComplete)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "restoreFromBackupUri(cb) failed: ${e.message}", e)
@@ -2295,6 +2287,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             repository.clearTransactions()
             repository.clearBudgets()
             repository.clearAccounts()
+            createdAccountsCache.clear()
             seedDefaultAccountsIfNeeded()
             playDeleteSound()
             _toastMessage.emit("All data cleared successfully")
@@ -2483,7 +2476,8 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val cutoffTime = cal.timeInMillis
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
-                val projectedTransactions = allTransactions.value.toMutableList()
+                // From the database, not the screens' flow, which may be empty (just opened) or still hold the samples cleared above.
+                val projectedTransactions = repository.getAllTransactionsOnce().toMutableList()
                 val duplicateIndex = TransactionDuplicateIndex(projectedTransactions)
                 // Bug 2: clear stale cache so deleted accounts can be recreated
                 createdAccountsCache.clear()
@@ -2698,7 +2692,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                     ensureAccountExists(parsed.accountRef, sender, body)
                                     linkedAcc = repository.getAccountByRef(parsed.accountRef)
                                 }
-                                if (linkedAcc != null && !matchesSmsBlocklistPattern(linkedAcc.name) && !matchesSmsBlocklistPattern(sender)) {
+                                if (linkedAcc != null && !isSmsImportBlocked(linkedAcc, sender)) {
                                     val prevCreditLimit = linkedAcc.creditLimit
                                     val prevAvailableLimit = linkedAcc.availableLimit
                                     parsed.availableLimit?.let { repository.updateAccountAvailableLimit(linkedAcc.id, it) }
@@ -2753,7 +2747,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                         else emptyList()
                             for ((ref, bal) in pairs) {
                                 var linkedAcc = repository.getAccountByRef(ref)
-                                if (linkedAcc != null && !matchesSmsBlocklistPattern(linkedAcc.name) && !matchesSmsBlocklistPattern(sender)) {
+                                if (linkedAcc != null && !isSmsImportBlocked(linkedAcc, sender)) {
                                     // CC accounts report available credit; convert to snapshot format (avail - limit)
                                     // so that the display formula (creditLimit + bal) gives the correct available credit.
                                     val snapshotBal = if (linkedAcc.type == "CREDIT_CARD" && linkedAcc.creditLimit > 0)
@@ -2765,7 +2759,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 }
                                 parsed.availableLimit?.let {
                                     val acc = linkedAcc ?: repository.getAccountByRef(ref)
-                                    acc?.let { a -> repository.updateAccountAvailableLimit(a.id, it) }
+                                    acc?.takeIf { a -> !isSmsImportBlocked(a, sender) }?.let { a -> repository.updateAccountAvailableLimit(a.id, it) }
                                 }
                             }
                         }
@@ -2824,7 +2818,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val cutoffTime = cal.timeInMillis
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
-                val duplicateIndex = TransactionDuplicateIndex(allTransactions.value)
+                val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
                 val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
                 createdAccountsCache.clear()
 
@@ -3107,7 +3101,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val cutoffTime = cal.timeInMillis
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
-                val duplicateIndex = TransactionDuplicateIndex(allTransactions.value)
+                val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
                 // Bug 2: clear stale cache so deleted accounts can be recreated on rescan
                 createdAccountsCache.clear()
                 // Separate inclusion patterns from exclusion patterns (prefix '!')
@@ -3192,7 +3186,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                             ensureAccountExists(ref, sender, body)
                                             linkedAcc = repository.getAccountByRef(ref)
                                         }
-                                        if (linkedAcc != null && !matchesSmsBlocklistPattern(linkedAcc.name) && !matchesSmsBlocklistPattern(sender)) {
+                                        if (linkedAcc != null && !isSmsImportBlocked(linkedAcc, sender)) {
                                             repository.insertTransactions(pendingDatabaseInserts)
                                             pendingDatabaseInserts.clear()
                                             if (createBalanceAdjustIfNeeded(linkedAcc, bal, targetTime, body, sender)) {
@@ -3209,7 +3203,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                         ensureAccountExists(parsed.accountRef, sender, body)
                                         limitAcc = repository.getAccountByRef(parsed.accountRef)
                                     }
-                                    if (limitAcc != null) {
+                                    if (limitAcc != null && !isSmsImportBlocked(limitAcc, sender)) {
                                         parsed.availableLimit?.let { repository.updateAccountAvailableLimit(limitAcc.id, it) }
                                         parsed.totalCreditLimit?.let { repository.updateAccountCreditLimit(limitAcc.id, it) }
                                     }
@@ -3516,9 +3510,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
                 val budgets = repository.getAllBudgetsOnce()
-                val accounts = allAccounts.value
-                val transactions = allTransactions.value
-                val customCategories = allCustomCategories.value
+                val accounts = repository.getAllAccountsOnce()
+                val transactions = repository.getAllTransactionsOnce().sortedByDescending { it.timestamp }
+                val customCategories = repository.getAllCustomCategoriesOnce()
                 val output = context.contentResolver.openOutputStream(uri)
                     ?: throw java.io.IOException("Could not open backup destination")
                 output.bufferedWriter(Charsets.UTF_8).use { writer ->
@@ -3538,10 +3532,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     line("Date,Title,Amount,Category,Type,Account,Note")
                     for (transaction in transactions) {
                         val date = dateFormat.format(Date(transaction.timestamp))
-                        val title = transaction.title.replace(",", ";").replace("\"", "")
+                        val title = transaction.title.replace(",", ";").replace("\"", "").replace("\n", " ")
+                        val category = transaction.category.replace(",", ";")
                         val accountName = transaction.getAccountName().replace(",", ";")
                         val note = (transaction.note ?: "").replace(",", ";").replace("\"", "").replace("\n", " | ")
-                        line("$date,$title,${transaction.amount},${transaction.category},${transaction.type},$accountName,$note")
+                        line("$date,$title,${transaction.amount},$category,${transaction.type},$accountName,$note")
                     }
                     line("")
 
@@ -3581,9 +3576,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val content = context.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
                     ?: run { _toastMessage.emit("Could not open backup file."); return@launch }
                 if (content.trimStart().startsWith("{")) {
-                    restoreFromJsonContent(content) { _, _ -> }
+                    restoreFromJsonContent(content, cleanRestore = false) { _, _ -> }
                 } else {
-                    restoreFromCsvLines(content.lineSequence()) { _, _ -> }
+                    restoreFromCsvLines(content.lineSequence(), cleanRestore = false) { _, _ -> }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Restore backup failed: ${e.message}", e)
@@ -3592,7 +3587,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun restoreFromJsonContent(content: String, onComplete: (Boolean, String?) -> Unit) {
+    private suspend fun restoreFromJsonContent(content: String, cleanRestore: Boolean, onComplete: (Boolean, String?) -> Unit) {
         try {
             val wrapper = JSONObject(content)
             val encrypted = wrapper.optString("encrypted", "")
@@ -3602,12 +3597,13 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             // A valid backup replaces the sample data instead of merging with it.
             DemoData.clearIfActive(getApplication(), db.financeDao())
 
-            // Load existing fingerprints for dedup — no destructive clear
-            val existingTxFingerprints = repository.getAllTransactionsOnce()
+            // Load existing fingerprints for dedup (a clean restore replaces everything, so nothing counts as existing)
+            val existingTxFingerprints = (if (cleanRestore) emptyList() else repository.getAllTransactionsOnce())
                 .mapTo(mutableSetOf()) { "${it.title}|${it.amount}|${it.type}|${it.timestamp}" }
-            val existingAccountNames = repository.getAllAccountsOnce().mapTo(mutableSetOf()) { it.name }
-            val existingBudgetKeys = repository.getAllBudgetsOnce().mapTo(mutableSetOf()) { "${it.category}|${it.monthYear}" }
-            val existingCatNames = repository.getAllCustomCategoriesOnce().mapTo(mutableSetOf()) { it.name }
+            val existingAccountNames = (if (cleanRestore) emptyList() else repository.getAllAccountsOnce()).mapTo(mutableSetOf()) { it.name }
+            val existingBudgetKeys = (if (cleanRestore) emptyList() else repository.getAllBudgetsOnce())
+                .mapTo(mutableSetOf()) { "${it.category}|${it.monthYear}" }
+            val existingCatNames = (if (cleanRestore) emptyList() else repository.getAllCustomCategoriesOnce()).mapTo(mutableSetOf()) { it.name }
 
             var accountsRestored = 0
             var txRestored = 0
@@ -3623,15 +3619,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val obj = accArray.getJSONObject(i)
                 val name = obj.getString("name")
                 if (existingAccountNames.add(name)) {
-                    accountsToRestore.add(Account(
-                        name = name,
-                        type = obj.getString("type"),
-                        lastFour = if (obj.isNull("lastFour")) null else obj.optString("lastFour").ifBlank { null },
-                        creditLimit = obj.optDouble("creditLimit", 0.0),
-                        availableLimit = obj.optDouble("availableLimit", 0.0),
-                        sharedLimitGroupId = if (obj.isNull("sharedLimitGroupId")) null else obj.optString("sharedLimitGroupId").ifBlank { null },
-                        balance = obj.optDouble("balance", 0.0)
-                    ))
+                    accountsToRestore.add(accountFromBackupJson(obj))
                     accountsRestored++
                 }
             }
@@ -3686,8 +3674,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 accountsToRestore,
                 transactionsToRestore,
                 budgetsToRestore,
-                categoriesToRestore
+                categoriesToRestore,
+                replaceExisting = cleanRestore
             )
+            if (cleanRestore) clearSettingsForCleanRestore()
 
             // Restore merchant → category rules (merge: add rules not already present — one per
             // pattern AND type, since a pattern may have both an expense and an income rule)
@@ -3726,8 +3716,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (incoming.isNotEmpty()) saveUpcomingHistory(currentHistory + incoming)
             }
 
-            _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
-            addNotification("Backup Restored", "Merged +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
+            _toastMessage.emit(
+                "${if (cleanRestore) "Restored" else "Merged"} from backup: +$txRestored transactions, +$accountsRestored accounts, " +
+                    "+$budgetsRestored budgets, +$customCatsRestored categories.${if (cleanRestore) "" else " Existing records kept."}"
+            )
+            addNotification("Backup Restored", "${if (cleanRestore) "Restored" else "Merged"} +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
             playScanCompleteSound()
             withContext(Dispatchers.Main) { onComplete(true, null) }
         } catch (e: Exception) {
@@ -3736,8 +3729,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    private suspend fun restoreFromCsvLines(lines: Sequence<String>, onComplete: (Boolean, String?) -> Unit) {
+    private suspend fun restoreFromCsvLines(lines: Sequence<String>, cleanRestore: Boolean, onComplete: (Boolean, String?) -> Unit) {
         try {
+            if (!isCsvBackup(lines)) throw Exception("This isn't an AutoLedger backup file")
             DemoData.clearIfActive(getApplication(), db.financeDao())   // restored data replaces the samples
             val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
             var section = ""
@@ -3750,12 +3744,13 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             val budgetsToRestore = mutableListOf<BudgetEntry>()
             val categoriesToRestore = mutableListOf<CustomCategory>()
 
-            // Load existing fingerprints for dedup — no destructive clear
-            val existingTxFingerprints = repository.getAllTransactionsOnce()
+            // Load existing fingerprints for dedup (a clean restore replaces everything, so nothing counts as existing)
+            val existingTxFingerprints = (if (cleanRestore) emptyList() else repository.getAllTransactionsOnce())
                 .mapTo(mutableSetOf()) { "${it.title}|${it.amount}|${it.type}|${it.timestamp}" }
-            val existingAccountNames = repository.getAllAccountsOnce().mapTo(mutableSetOf()) { it.name }
-            val existingBudgetKeys = repository.getAllBudgetsOnce().mapTo(mutableSetOf()) { "${it.category}|${it.monthYear}" }
-            val existingCatNames = repository.getAllCustomCategoriesOnce().mapTo(mutableSetOf()) { it.name }
+            val existingAccountNames = (if (cleanRestore) emptyList() else repository.getAllAccountsOnce()).mapTo(mutableSetOf()) { it.name }
+            val existingBudgetKeys = (if (cleanRestore) emptyList() else repository.getAllBudgetsOnce())
+                .mapTo(mutableSetOf()) { "${it.category}|${it.monthYear}" }
+            val existingCatNames = (if (cleanRestore) emptyList() else repository.getAllCustomCategoriesOnce()).mapTo(mutableSetOf()) { it.name }
 
             for (line in lines) {
                 val trimmed = line.trim()
@@ -3824,10 +3819,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 accountsToRestore,
                 transactionsToRestore,
                 budgetsToRestore,
-                categoriesToRestore
+                categoriesToRestore,
+                replaceExisting = cleanRestore
             )
-            _toastMessage.emit("Merged from backup: +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets, +$customCatsRestored categories. Existing records kept.")
-            addNotification("Backup Restored", "Merged +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
+            if (cleanRestore) clearSettingsForCleanRestore()
+            _toastMessage.emit(
+                "${if (cleanRestore) "Restored" else "Merged"} from backup: +$txRestored transactions, +$accountsRestored accounts, " +
+                    "+$budgetsRestored budgets, +$customCatsRestored categories.${if (cleanRestore) "" else " Existing records kept."}"
+            )
+            addNotification("Backup Restored", "${if (cleanRestore) "Restored" else "Merged"} +$txRestored transactions, +$accountsRestored accounts, +$budgetsRestored budgets.")
             playScanCompleteSound()
             withContext(Dispatchers.Main) { onComplete(true, null) }
         } catch (e: Exception) {

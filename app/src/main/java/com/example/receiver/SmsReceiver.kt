@@ -14,6 +14,8 @@ import com.example.utils.SmsParser
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isDuplicateImportedTransaction
 import com.example.utils.isProActive
+import com.example.utils.isSmsTrackingBlocked
+import com.example.utils.matchesSmsBlocklist
 import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
 import com.example.utils.inferSmsCardKind
@@ -52,284 +54,82 @@ class SmsReceiver : BroadcastReceiver() {
             val sender = smsMessages[0].originatingAddress ?: "SMS Alert"
             val timestampMillis = smsMessages[0].timestampMillis
 
-                // Launch background thread to insert transaction securely
-                CoroutineScope(Dispatchers.IO).launch {
-                    val parsed = SmsParser.parseOffline(body, sender, timestampMillis)
-                    if (parsed != null) {
-                        val db = FinanceDatabase.getDatabase(context.applicationContext)
-                        val dao = db.financeDao()
-                        // The first real SMS import replaces the sample data.
-                        com.example.utils.DemoData.clearIfActive(context.applicationContext, dao)
+            // goAsync keeps the process alive until the import is done; without it Android may stop the
+            // app as soon as onReceive returns and the transaction is lost.
+            val appContext = context.applicationContext
+            val pendingResult = goAsync()
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    importSms(appContext, body, sender, timestampMillis)
+                } catch (e: Exception) {
+                    Log.e("SmsReceiver", "Importing an incoming SMS failed: ${e.message}", e)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("SmsReceiver", "Error receiving incoming SMS: ${e.message}", e)
+        }
+    }
 
-                        val targetTime = parsed.parsedTimestamp ?: timestampMillis
+    /** Parses one incoming SMS and stores the transaction, transfer or balance snapshot it reports. */
+    private suspend fun importSms(context: Context, body: String, sender: String, timestampMillis: Long) {
+        val parsed = SmsParser.parseOffline(body, sender, timestampMillis)
+        if (parsed != null) {
+            val db = FinanceDatabase.getDatabase(context.applicationContext)
+            val dao = db.financeDao()
+            // The first real SMS import replaces the sample data.
+            com.example.utils.DemoData.clearIfActive(context.applicationContext, dao)
 
-                        // --- Handle balance-snapshot SMS (available balance notification) ---
-                        val balanceSyncEnabled = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
-                            .getBoolean("enable_balance_sync", true)
-                        if (parsed.isBalanceUpdate) {
-                            val isCcSummary = parsed.totalCreditLimit != null
+            val targetTime = parsed.parsedTimestamp ?: timestampMillis
 
-                            if (isCcSummary) {
-                                // CC Summary: update creditLimit + availableLimit on the account.
-                                // No Balance Sync transaction — outstanding is derived from limits fields.
-                                if (parsed.accountRef != null) {
-                                    val hyphen = parsed.accountRef.indexOf('-')
-                                    val refDigits = if (hyphen != -1) parsed.accountRef.substring(hyphen + 1) else parsed.accountRef
-                                    var limitAcc = dao.getAccountByLastFour(refDigits)
-                                        ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
-                                    if (limitAcc == null) {
-                                        ensureAccountExists(context, dao, parsed.accountRef, sender, body)
-                                        limitAcc = dao.getAccountByLastFour(refDigits)
-                                            ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
-                                    }
-                                    if (limitAcc != null) {
-                                        val prevCreditLimit = limitAcc.creditLimit
-                                        val prevAvailableLimit = limitAcc.availableLimit
-                                        parsed.availableLimit?.let { dao.updateAccountAvailableLimit(limitAcc.id, it) }
-                                        parsed.totalCreditLimit?.let { dao.updateAccountCreditLimit(limitAcc.id, it) }
-                                        // Create a negative-outstanding BALANCE_UPDATE snapshot (same as bank Balance Sync)
-                                        val availLimit = parsed.availableLimit ?: limitAcc.availableLimit
-                                        val creditLimit = parsed.totalCreditLimit ?: limitAcc.creditLimit
-                                        if (creditLimit > 0) {
-                                            val snapshot = availLimit - creditLimit  // negative = outstanding debt
-                                            val prevSnap = dao.getLatestBalanceAnchorAmount(limitAcc.name)
-                                            val expectedBalance = computeExpectedBalanceBeforeSync(dao, limitAcc, prevSnap, timestampMillis)
-                                            val snapTx = TransactionEntry(
-                                                title = "Balance Sync",
-                                                amount = snapshot,
-                                                category = "ADJUST",
-                                                type = "BALANCE_UPDATE",
-                                                smsSender = sender,
-                                                smsBody = body,
-                                                timestamp = timestampMillis,
-                                                note = "[Acc: ${limitAcc.name}]${com.example.utils.ccSnapshotTags(creditLimit, availLimit)}"
-                                            )
-                                            // Check + replace/insert in one Room transaction — avoids a
-                                            // duplicate snapshot if this same SMS is also mid-processing
-                                            // via a concurrent Scan Inbox run.
-                                            if (dao.upsertBalanceSync(limitAcc.name, timestampMillis, snapTx)) {
-                                                saveReceiverFingerprint(context, "Balance Sync|$snapshot|BALANCE_UPDATE|$timestampMillis")
-                                                val delta = if (expectedBalance != null) snapshot - expectedBalance else null
-                                                val deltaTxt = if (delta != null) {
-                                                    val sign = if (delta >= 0) "+" else "-"
-                                                    " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
-                                                } else ""
-                                                appendPersistedNotification(
-                                                    context,
-                                                    "Balance Sync",
-                                                    "${limitAcc.name}: \u20b9${"%.2f".format(snapshot)}$deltaTxt",
-                                                    refAccountName = limitAcc.name, refSyncTimestamp = timestampMillis, refDeltaAmount = delta
-                                                )
-                                            }
-                                        }
-                                        if (kotlin.math.abs(prevCreditLimit - creditLimit) > 0.01 || kotlin.math.abs(prevAvailableLimit - availLimit) > 0.01) {
-                                            appendPersistedNotification(
-                                                context,
-                                                "CC Limits Updated",
-                                                "${limitAcc.name}: Credit Limit ₹${"%.2f".format(prevCreditLimit)} → ₹${"%.2f".format(creditLimit)}, " +
-                                                    "Available ₹${"%.2f".format(prevAvailableLimit)} → ₹${"%.2f".format(availLimit)}"
-                                            )
-                                        }
-                                        withContext(Dispatchers.Main) {
-                                            Toast.makeText(context, "AutoLedger: CC limits updated for ${limitAcc.name} (Available ₹${"%.2f".format(availLimit)})", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
-                            } else if (balanceSyncEnabled && parsed.availableBalance != null) {
-                                // Regular bank balance SMS: create Balance Sync when Bal Sync is ON
-                                val pairs: List<Pair<String, Double>> = if (parsed.allBalancePairs.isNotEmpty()) {
-                                    parsed.allBalancePairs
-                                } else if (parsed.accountRef != null) {
-                                    val hyphen = parsed.accountRef.indexOf('-')
-                                    val digits = if (hyphen != -1) parsed.accountRef.substring(hyphen + 1) else parsed.accountRef
-                                    listOf(digits to parsed.availableBalance)
-                                } else emptyList()
+            // --- Handle balance-snapshot SMS (available balance notification) ---
+            val balanceSyncEnabled = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
+                .getBoolean("enable_balance_sync", true)
+            if (parsed.isBalanceUpdate) {
+                val isCcSummary = parsed.totalCreditLimit != null
 
-                                for ((refDigits, bal) in pairs) {
-                                    val linkedAcc = dao.getAccountByLastFour(refDigits)
-                                        ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
-                                    if (linkedAcc != null) {
-                                        // CC accounts report available credit; convert to snapshot format (avail - limit)
-                                        // so that the display formula (creditLimit + bal) gives the correct available credit.
-                                        val snapshotBal = if (linkedAcc.type == "CREDIT_CARD" && linkedAcc.creditLimit > 0)
-                                            bal - linkedAcc.creditLimit else bal
-                                        val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
-                                        val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, targetTime)
-                                        val snapTx = TransactionEntry(
-                                            title = "Balance Sync",
-                                            amount = snapshotBal,
-                                            category = "ADJUST",
-                                            type = "BALANCE_UPDATE",
-                                            smsSender = sender,
-                                            smsBody = body,
-                                            timestamp = targetTime,
-                                            note = "[Acc: ${linkedAcc.name}]"
-                                        )
-                                        // Check + replace/insert in one Room transaction — avoids a
-                                        // duplicate snapshot if Scan Inbox re-processes this same SMS
-                                        // around the same time.
-                                        if (dao.upsertBalanceSync(linkedAcc.name, targetTime, snapTx)) {
-                                            saveReceiverFingerprint(context, "Balance Sync|$snapshotBal|BALANCE_UPDATE|$targetTime")
-                                            val delta = if (expectedBalance != null) snapshotBal - expectedBalance else null
-                                            val deltaTxt = if (delta != null) {
-                                                val sign = if (delta >= 0) "+" else "-"
-                                                " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
-                                            } else ""
-                                            // Message amount MUST match the stored tx.amount (snapshotBal, not the
-                                            // raw reported `bal`) so the app's "Create missing entry" prompt can
-                                            // find this exact Balance Sync transaction by its displayed amount.
-                                            appendPersistedNotification(
-                                                context,
-                                                "Balance Sync",
-                                                "${linkedAcc.name}: \u20b9${String.format("%.2f", snapshotBal)}$deltaTxt",
-                                                refAccountName = linkedAcc.name, refSyncTimestamp = targetTime, refDeltaAmount = delta
-                                            )
-                                            withContext(Dispatchers.Main) {
-                                    Toast.makeText(context, "AutoLedger: Balance ₹${String.format("%.2f", bal)} → ${linkedAcc.name}", Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            return@launch  // Don't also create a regular transaction
+                if (isCcSummary) {
+                    // CC Summary: update creditLimit + availableLimit on the account.
+                    // No Balance Sync transaction — outstanding is derived from limits fields.
+                    if (parsed.accountRef != null) {
+                        val hyphen = parsed.accountRef.indexOf('-')
+                        val refDigits = if (hyphen != -1) parsed.accountRef.substring(hyphen + 1) else parsed.accountRef
+                        var limitAcc = dao.getAccountByLastFour(refDigits)
+                            ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
+                        if (limitAcc == null) {
+                            ensureAccountExists(context, dao, parsed.accountRef, sender, body)
+                            limitAcc = dao.getAccountByLastFour(refDigits)
+                                ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
                         }
-
-                        // --- Regular expense / income transaction ---
-                        val walletName = ensureAccountExists(context, dao, parsed.accountRef, sender, body) ?: return@launch
-                        val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-                        val duplicateCandidates = (
-                            dao.getTransactionsWithSmsBody(body) +
-                                dao.getTransactionsForAmountAndType(
-                                    parsed.amount,
-                                    parsed.type,
-                                    targetTime - 24 * 60 * 60 * 1000L,
-                                    targetTime + 24 * 60 * 60 * 1000L
-                                ) +
-                                dao.getTransactionsForAmountAndType(
-                                    parsed.amount,
-                                    "TRANSFER",
-                                    targetTime - 4 * 60 * 60 * 1000L,
-                                    targetTime + 4 * 60 * 60 * 1000L
-                                )
-                        ).distinctBy { it.id }
-                        val isDuplicate = duplicateCandidates.any { existing ->
-                            isDuplicateImportedTransaction(
-                                existing = existing,
-                                incomingSmsBody = body,
-                                incomingTitle = parsed.title,
-                                incomingAmount = parsed.amount,
-                                incomingType = parsed.type,
-                                incomingTimestamp = targetTime,
-                                incomingReference = incomingRef,
-                                incomingAccountName = walletName
-                            )
-                        }
-                        if (!isDuplicate) {
-                            val merchantRules = com.example.utils.loadMerchantCategoryRules(context)
-                            val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, parsed.type, merchantRules)
-                                ?: parsed.category.name
-                            val transaction = TransactionEntry(
-                                title = parsed.title,
-                                amount = parsed.amount,
-                                category = finalCategory,
-                                type = parsed.type,
-                                smsSender = sender,
-                                smsBody = body,
-                                timestamp = targetTime,
-                                note = "[Acc: $walletName]"
-                            )
-
-                            // Transfer pair detection: if a recent SMS with the same UPI ref no
-                            // already exists with the opposite type, merge both into one TRANSFER.
-                            val transferCounterpart = if (incomingRef != null && parsed.type in listOf("EXPENSE", "INCOME")) {
-                                dao.getTransactionsForAmountAndType(
-                                    parsed.amount,
-                                    if (parsed.type == "EXPENSE") "INCOME" else "EXPENSE",
-                                    targetTime - 4 * 60 * 60 * 1000L,
-                                    targetTime + 4 * 60 * 60 * 1000L
-                                ).firstOrNull { existing ->
-                                    val existRef = com.example.utils.SmsParser.getReferenceNumber(existing.smsBody)
-                                    existRef != null && existRef == incomingRef &&
-                                    existing.amount == parsed.amount &&
-                                    existing.type != parsed.type &&
-                                    existing.type in listOf("EXPENSE", "INCOME")
-                                }
-                            } else null
-
-                            if (transferCounterpart != null) {
-                                val fromAcc = if (parsed.type == "EXPENSE") walletName else transferCounterpart.getAccountName()
-                                val toAcc   = if (parsed.type == "INCOME") walletName else transferCounterpart.getAccountName()
-                                dao.deleteTransactionById(transferCounterpart.id)
-                                val transferTx = TransactionEntry(
-                                    title = parsed.title,
-                                    amount = parsed.amount,
-                                    category = "TRANSFER",
-                                    type = "TRANSFER",
-                                    smsSender = sender,
-                                    smsBody = body,
-                                    timestamp = targetTime,
-                                    note = run {
-                                        val incRefTag = if (incomingRef != null) "[IncRef: $incomingRef]" else ""
-                                        "[Acc: $fromAcc][To: $toAcc][T:A]$incRefTag"
-                                    }
-                                )
-                                dao.insertTransaction(transferTx)
-                                saveReceiverFingerprint(context, "${transferTx.title}|${transferTx.amount}|TRANSFER|${transferTx.timestamp}")
-                                withContext(Dispatchers.Main) {
-                                    Toast.makeText(context, "AutoLedger: Transfer ₹${parsed.amount} ($fromAcc → $toAcc)", Toast.LENGTH_LONG).show()
-                                }
-                                return@launch
-                            }
-
-                            dao.insertTransaction(transaction)
-                            saveReceiverFingerprint(context, "${transaction.title}|${transaction.amount}|${transaction.type}|${transaction.timestamp}")
-
-                            // Keep CC availableLimit in sync with live incoming transactions.
-                            // Live SMS is always post-any-existing-CC-Summary, so delta is always valid.
-                            val linkedAcc = dao.getAccountByName(walletName)
-                            if (linkedAcc != null && linkedAcc.type == "CREDIT_CARD") {
-                                when {
-                                    // CC Payment SMS reports the exact available limit — set it directly
-                                    parsed.availableLimit != null ->
-                                        dao.updateAccountAvailableLimit(linkedAcc.id, parsed.availableLimit)
-                                    // Regular expense/income with a known credit limit — apply delta
-                                    // (live SMS always post-CC-Summary, no pre-summary guard needed)
-                                    linkedAcc.creditLimit > 0 && (parsed.type == "EXPENSE" || parsed.type == "INCOME") -> {
-                                        val delta = if (parsed.type == "EXPENSE") -parsed.amount else parsed.amount
-                                        dao.updateAccountAvailableLimit(linkedAcc.id, linkedAcc.availableLimit + delta)
-                                    }
-                                }
-                            }
-
-                            // If this SMS ALSO reported an appended available balance (e.g.
-                            // "Avl Bal Rs.X", "Bal: INR X") alongside the regular transaction,
-                            // create/refresh a Balance Sync snapshot too — mirrors the bulk
-                            // SMS-scan import path (FinanceViewModel), which already did this;
-                            // this live single-SMS receiver previously only created a Balance
-                            // Sync for PURE balance-notification SMS (isBalanceUpdate == true),
-                            // silently skipping this for every live-received regular
-                            // transaction that happened to also report its resulting balance.
-                            if (balanceSyncEnabled && parsed.availableBalance != null && linkedAcc != null && linkedAcc.type != "CREDIT_CARD") {
-                                val bsTs = targetTime + 1L
-                                val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
-                                val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, bsTs)
+                        if (limitAcc != null && !isImportBlocked(context, limitAcc, sender)) {
+                            val prevCreditLimit = limitAcc.creditLimit
+                            val prevAvailableLimit = limitAcc.availableLimit
+                            parsed.availableLimit?.let { dao.updateAccountAvailableLimit(limitAcc.id, it) }
+                            parsed.totalCreditLimit?.let { dao.updateAccountCreditLimit(limitAcc.id, it) }
+                            // Create a negative-outstanding BALANCE_UPDATE snapshot (same as bank Balance Sync)
+                            val availLimit = parsed.availableLimit ?: limitAcc.availableLimit
+                            val creditLimit = parsed.totalCreditLimit ?: limitAcc.creditLimit
+                            if (creditLimit > 0) {
+                                val snapshot = availLimit - creditLimit  // negative = outstanding debt
+                                val prevSnap = dao.getLatestBalanceAnchorAmount(limitAcc.name)
+                                val expectedBalance = computeExpectedBalanceBeforeSync(dao, limitAcc, prevSnap, timestampMillis)
                                 val snapTx = TransactionEntry(
                                     title = "Balance Sync",
-                                    amount = parsed.availableBalance,
-                                    category = "",
+                                    amount = snapshot,
+                                    category = "ADJUST",
                                     type = "BALANCE_UPDATE",
                                     smsSender = sender,
                                     smsBody = body,
-                                    timestamp = bsTs,
-                                    note = "[Acc: ${linkedAcc.name}]"
+                                    timestamp = timestampMillis,
+                                    note = "[Acc: ${limitAcc.name}]${com.example.utils.ccSnapshotTags(creditLimit, availLimit)}"
                                 )
                                 // Check + replace/insert in one Room transaction — avoids a
-                                // duplicate snapshot if Scan Inbox re-processes this same SMS
-                                // around the same time.
-                                if (dao.upsertBalanceSync(linkedAcc.name, bsTs, snapTx)) {
-                                    saveReceiverFingerprint(context, "Balance Sync|${parsed.availableBalance}|BALANCE_UPDATE|$bsTs")
-                                    val delta = if (expectedBalance != null) parsed.availableBalance - expectedBalance else null
+                                // duplicate snapshot if this same SMS is also mid-processing
+                                // via a concurrent Scan Inbox run.
+                                if (dao.upsertBalanceSync(limitAcc.name, timestampMillis, snapTx)) {
+                                    saveReceiverFingerprint(context, "Balance Sync|$snapshot|BALANCE_UPDATE|$timestampMillis")
+                                    val delta = if (expectedBalance != null) snapshot - expectedBalance else null
                                     val deltaTxt = if (delta != null) {
                                         val sign = if (delta >= 0) "+" else "-"
                                         " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
@@ -337,27 +137,243 @@ class SmsReceiver : BroadcastReceiver() {
                                     appendPersistedNotification(
                                         context,
                                         "Balance Sync",
-                                        "${linkedAcc.name}: \u20b9${"%.2f".format(parsed.availableBalance)}$deltaTxt",
-                                        refAccountName = linkedAcc.name, refSyncTimestamp = bsTs, refDeltaAmount = delta
+                                        "${limitAcc.name}: \u20b9${"%.2f".format(snapshot)}$deltaTxt",
+                                        refAccountName = limitAcc.name, refSyncTimestamp = timestampMillis, refDeltaAmount = delta
                                     )
                                 }
                             }
-
-                            withContext(Dispatchers.Main) {
-                                val direction = if (parsed.type == "INCOME") "Income" else "Expense"
-                                Toast.makeText(
+                            if (kotlin.math.abs(prevCreditLimit - creditLimit) > 0.01 || kotlin.math.abs(prevAvailableLimit - availLimit) > 0.01) {
+                                appendPersistedNotification(
                                     context,
-                                    "AutoLedger: $direction ₹${parsed.amount} at ${parsed.title}",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                    "CC Limits Updated",
+                                    "${limitAcc.name}: Credit Limit ₹${"%.2f".format(prevCreditLimit)} → ₹${"%.2f".format(creditLimit)}, " +
+                                        "Available ₹${"%.2f".format(prevAvailableLimit)} → ₹${"%.2f".format(availLimit)}"
+                                )
                             }
-                        } else {
-                            Log.d("SmsReceiver", "Incoming transaction from this SMS body already exists.")
+                            withContext(Dispatchers.Main) {
+                                Toast.makeText(context, "AutoLedger: CC limits updated for ${limitAcc.name} (Available ₹${"%.2f".format(availLimit)})", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                } else if (balanceSyncEnabled && parsed.availableBalance != null) {
+                    // Regular bank balance SMS: create Balance Sync when Bal Sync is ON
+                    val pairs: List<Pair<String, Double>> = if (parsed.allBalancePairs.isNotEmpty()) {
+                        parsed.allBalancePairs
+                    } else if (parsed.accountRef != null) {
+                        val hyphen = parsed.accountRef.indexOf('-')
+                        val digits = if (hyphen != -1) parsed.accountRef.substring(hyphen + 1) else parsed.accountRef
+                        listOf(digits to parsed.availableBalance)
+                    } else emptyList()
+
+                    for ((refDigits, bal) in pairs) {
+                        val linkedAcc = dao.getAccountByLastFour(refDigits)
+                            ?: if (refDigits.length == 3) dao.getAccountByLastFourSuffix(refDigits) else null
+                        if (linkedAcc != null && !isImportBlocked(context, linkedAcc, sender)) {
+                            // CC accounts report available credit; convert to snapshot format (avail - limit)
+                            // so that the display formula (creditLimit + bal) gives the correct available credit.
+                            val snapshotBal = if (linkedAcc.type == "CREDIT_CARD" && linkedAcc.creditLimit > 0)
+                                bal - linkedAcc.creditLimit else bal
+                            val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
+                            val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, targetTime)
+                            val snapTx = TransactionEntry(
+                                title = "Balance Sync",
+                                amount = snapshotBal,
+                                category = "ADJUST",
+                                type = "BALANCE_UPDATE",
+                                smsSender = sender,
+                                smsBody = body,
+                                timestamp = targetTime,
+                                note = "[Acc: ${linkedAcc.name}]"
+                            )
+                            // Check + replace/insert in one Room transaction — avoids a
+                            // duplicate snapshot if Scan Inbox re-processes this same SMS
+                            // around the same time.
+                            if (dao.upsertBalanceSync(linkedAcc.name, targetTime, snapTx)) {
+                                saveReceiverFingerprint(context, "Balance Sync|$snapshotBal|BALANCE_UPDATE|$targetTime")
+                                val delta = if (expectedBalance != null) snapshotBal - expectedBalance else null
+                                val deltaTxt = if (delta != null) {
+                                    val sign = if (delta >= 0) "+" else "-"
+                                    " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
+                                } else ""
+                                // Message amount MUST match the stored tx.amount (snapshotBal, not the
+                                // raw reported `bal`) so the app's "Create missing entry" prompt can
+                                // find this exact Balance Sync transaction by its displayed amount.
+                                appendPersistedNotification(
+                                    context,
+                                    "Balance Sync",
+                                    "${linkedAcc.name}: \u20b9${String.format("%.2f", snapshotBal)}$deltaTxt",
+                                    refAccountName = linkedAcc.name, refSyncTimestamp = targetTime, refDeltaAmount = delta
+                                )
+                                withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "AutoLedger: Balance ₹${String.format("%.2f", bal)} → ${linkedAcc.name}", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         }
                     }
                 }
-        } catch (e: Exception) {
-            Log.e("SmsReceiver", "Error receiving incoming SMS: ${e.message}", e)
+
+                return  // Don't also create a regular transaction
+            }
+
+            // --- Regular expense / income transaction ---
+            val walletName = ensureAccountExists(context, dao, parsed.accountRef, sender, body) ?: return
+            val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
+            val duplicateCandidates = (
+                dao.getTransactionsWithSmsBody(body) +
+                    dao.getTransactionsForAmountAndType(
+                        parsed.amount,
+                        parsed.type,
+                        targetTime - 24 * 60 * 60 * 1000L,
+                        targetTime + 24 * 60 * 60 * 1000L
+                    ) +
+                    dao.getTransactionsForAmountAndType(
+                        parsed.amount,
+                        "TRANSFER",
+                        targetTime - 4 * 60 * 60 * 1000L,
+                        targetTime + 4 * 60 * 60 * 1000L
+                    )
+            ).distinctBy { it.id }
+            val isDuplicate = duplicateCandidates.any { existing ->
+                isDuplicateImportedTransaction(
+                    existing = existing,
+                    incomingSmsBody = body,
+                    incomingTitle = parsed.title,
+                    incomingAmount = parsed.amount,
+                    incomingType = parsed.type,
+                    incomingTimestamp = targetTime,
+                    incomingReference = incomingRef,
+                    incomingAccountName = walletName
+                )
+            }
+            if (!isDuplicate) {
+                val merchantRules = com.example.utils.loadMerchantCategoryRules(context)
+                val finalCategory = com.example.utils.applyMerchantRulesToCategory(parsed.title, parsed.type, merchantRules)
+                    ?: parsed.category.name
+                val transaction = TransactionEntry(
+                    title = parsed.title,
+                    amount = parsed.amount,
+                    category = finalCategory,
+                    type = parsed.type,
+                    smsSender = sender,
+                    smsBody = body,
+                    timestamp = targetTime,
+                    note = "[Acc: $walletName]"
+                )
+
+                // Transfer pair detection: if a recent SMS with the same UPI ref no
+                // already exists with the opposite type, merge both into one TRANSFER.
+                val transferCounterpart = if (incomingRef != null && parsed.type in listOf("EXPENSE", "INCOME")) {
+                    dao.getTransactionsForAmountAndType(
+                        parsed.amount,
+                        if (parsed.type == "EXPENSE") "INCOME" else "EXPENSE",
+                        targetTime - 4 * 60 * 60 * 1000L,
+                        targetTime + 4 * 60 * 60 * 1000L
+                    ).firstOrNull { existing ->
+                        val existRef = com.example.utils.SmsParser.getReferenceNumber(existing.smsBody)
+                        existRef != null && existRef == incomingRef &&
+                        existing.amount == parsed.amount &&
+                        existing.type != parsed.type &&
+                        existing.type in listOf("EXPENSE", "INCOME")
+                    }
+                } else null
+
+                if (transferCounterpart != null) {
+                    val fromAcc = if (parsed.type == "EXPENSE") walletName else transferCounterpart.getAccountName()
+                    val toAcc   = if (parsed.type == "INCOME") walletName else transferCounterpart.getAccountName()
+                    dao.deleteTransactionById(transferCounterpart.id)
+                    val transferTx = TransactionEntry(
+                        title = parsed.title,
+                        amount = parsed.amount,
+                        category = "TRANSFER",
+                        type = "TRANSFER",
+                        smsSender = sender,
+                        smsBody = body,
+                        timestamp = targetTime,
+                        note = run {
+                            val incRefTag = if (incomingRef != null) "[IncRef: $incomingRef]" else ""
+                            "[Acc: $fromAcc][To: $toAcc][T:A]$incRefTag"
+                        }
+                    )
+                    dao.insertTransaction(transferTx)
+                    saveReceiverFingerprint(context, "${transferTx.title}|${transferTx.amount}|TRANSFER|${transferTx.timestamp}")
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "AutoLedger: Transfer ₹${parsed.amount} ($fromAcc → $toAcc)", Toast.LENGTH_LONG).show()
+                    }
+                    return
+                }
+
+                dao.insertTransaction(transaction)
+                saveReceiverFingerprint(context, "${transaction.title}|${transaction.amount}|${transaction.type}|${transaction.timestamp}")
+
+                // Keep CC availableLimit in sync with live incoming transactions.
+                // Live SMS is always post-any-existing-CC-Summary, so delta is always valid.
+                val linkedAcc = dao.getAccountByName(walletName)
+                if (linkedAcc != null && linkedAcc.type == "CREDIT_CARD") {
+                    when {
+                        // CC Payment SMS reports the exact available limit — set it directly
+                        parsed.availableLimit != null ->
+                            dao.updateAccountAvailableLimit(linkedAcc.id, parsed.availableLimit)
+                        // Regular expense/income with a known credit limit — apply delta
+                        // (live SMS always post-CC-Summary, no pre-summary guard needed)
+                        linkedAcc.creditLimit > 0 && (parsed.type == "EXPENSE" || parsed.type == "INCOME") -> {
+                            val delta = if (parsed.type == "EXPENSE") -parsed.amount else parsed.amount
+                            dao.updateAccountAvailableLimit(linkedAcc.id, linkedAcc.availableLimit + delta)
+                        }
+                    }
+                }
+
+                // If this SMS ALSO reported an appended available balance (e.g.
+                // "Avl Bal Rs.X", "Bal: INR X") alongside the regular transaction,
+                // create/refresh a Balance Sync snapshot too — mirrors the bulk
+                // SMS-scan import path (FinanceViewModel), which already did this;
+                // this live single-SMS receiver previously only created a Balance
+                // Sync for PURE balance-notification SMS (isBalanceUpdate == true),
+                // silently skipping this for every live-received regular
+                // transaction that happened to also report its resulting balance.
+                if (balanceSyncEnabled && parsed.availableBalance != null && linkedAcc != null && linkedAcc.type != "CREDIT_CARD") {
+                    val bsTs = targetTime + 1L
+                    val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
+                    val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, bsTs)
+                    val snapTx = TransactionEntry(
+                        title = "Balance Sync",
+                        amount = parsed.availableBalance,
+                        category = "",
+                        type = "BALANCE_UPDATE",
+                        smsSender = sender,
+                        smsBody = body,
+                        timestamp = bsTs,
+                        note = "[Acc: ${linkedAcc.name}]"
+                    )
+                    // Check + replace/insert in one Room transaction — avoids a
+                    // duplicate snapshot if Scan Inbox re-processes this same SMS
+                    // around the same time.
+                    if (dao.upsertBalanceSync(linkedAcc.name, bsTs, snapTx)) {
+                        saveReceiverFingerprint(context, "Balance Sync|${parsed.availableBalance}|BALANCE_UPDATE|$bsTs")
+                        val delta = if (expectedBalance != null) parsed.availableBalance - expectedBalance else null
+                        val deltaTxt = if (delta != null) {
+                            val sign = if (delta >= 0) "+" else "-"
+                            " (${sign}\u20b9${"%.2f".format(kotlin.math.abs(delta))})"
+                        } else ""
+                        appendPersistedNotification(
+                            context,
+                            "Balance Sync",
+                            "${linkedAcc.name}: \u20b9${"%.2f".format(parsed.availableBalance)}$deltaTxt",
+                            refAccountName = linkedAcc.name, refSyncTimestamp = bsTs, refDeltaAmount = delta
+                        )
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
+                    val direction = if (parsed.type == "INCOME") "Income" else "Expense"
+                    Toast.makeText(
+                        context,
+                        "AutoLedger: $direction ₹${parsed.amount} at ${parsed.title}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            } else {
+                Log.d("SmsReceiver", "Incoming transaction from this SMS body already exists.")
+            }
         }
     }
 
@@ -416,6 +432,17 @@ class SmsReceiver : BroadcastReceiver() {
         } catch (_: Exception) {}
     }
 
+    private fun blocklistPatterns(context: Context): Set<String> =
+        context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).getStringSet("sms_blocklist_patterns", emptySet()) ?: emptySet()
+
+    /** Whether the user has turned off SMS imports for [account], by account or with the SMS blocklist. */
+    private fun isImportBlocked(context: Context, account: Account, sender: String): Boolean {
+        val blockedIds = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
+            .getStringSet("blocked_sms_account_ids", emptySet()) ?: emptySet()
+        val patterns = blocklistPatterns(context)
+        return isSmsTrackingBlocked(account, blockedIds) || matchesSmsBlocklist(account.name, patterns) || matchesSmsBlocklist(sender, patterns)
+    }
+
     private suspend fun ensureAccountExists(context: Context, dao: com.example.data.FinanceDao, accountRef: String?, senderHeader: String?, smsBody: String): String? {
         val last4Ref = accountRef ?: return "Cash Wallet"
 
@@ -424,26 +451,11 @@ class SmsReceiver : BroadcastReceiver() {
         // function's comment for why this generic lookup replaced per-wallet special cases).
         val walletDisplayName = com.example.utils.SmsParser.walletDisplayNameForRef(last4Ref)
         if (walletDisplayName != null) {
-            val blocklistPatterns = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
-                .getStringSet("sms_blocklist_patterns", emptySet()) ?: emptySet()
-            fun matchesBlocklist(ref: String): Boolean {
-                val refLower = ref.lowercase()
-                return blocklistPatterns.any { pat ->
-                    val p = pat.lowercase().trim()
-                    when {
-                        p.startsWith("*") && p.endsWith("*") && p.length > 2 -> refLower.contains(p.substring(1, p.length - 1))
-                        p.startsWith("*") -> refLower.endsWith(p.substring(1))
-                        p.endsWith("*") -> refLower.startsWith(p.dropLast(1))
-                        else -> refLower.contains(p)
-                    }
-                }
-            }
-            if (matchesBlocklist(walletDisplayName) || matchesBlocklist(senderHeader ?: "")) return null
+            val patterns = blocklistPatterns(context)
+            if (matchesSmsBlocklist(walletDisplayName, patterns) || matchesSmsBlocklist(senderHeader ?: "", patterns)) return null
             val existing = dao.getAllAccounts().first().find { it.name.equals(walletDisplayName, ignoreCase = true) }
             if (existing != null) {
-                val blockedIds = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
-                    .getStringSet("blocked_sms_account_ids", emptySet())?.toSet() ?: emptySet()
-                if (blockedIds.contains(existing.id)) return null
+                if (isImportBlocked(context, existing, senderHeader ?: "")) return null
                 return existing.name
             }
             dao.insertAccount(Account(name = walletDisplayName, balance = 0.0, type = "WALLET", lastFour = null))
@@ -468,13 +480,7 @@ class SmsReceiver : BroadcastReceiver() {
         val match = candidates.firstOrNull { smsBankMatchesAccount(extractedBank, it.name) }
             ?: candidates.singleOrNull()
         if (match != null) {
-            val blockedIds = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
-                .getStringSet("blocked_sms_account_ids", emptySet())
-                ?.toSet()
-                ?: emptySet()
-            if (blockedIds.contains(match.id)) {
-                return null
-            }
+            if (isImportBlocked(context, match, senderHeader ?: "")) return null
             return match.name
         }
 
@@ -495,20 +501,8 @@ class SmsReceiver : BroadcastReceiver() {
 
         val startBal = 0.0
         // Guard: do NOT create account if name or sender is in the SMS Import Blocklist
-        val blocklistPatterns = context.getSharedPreferences("finance_settings", Context.MODE_PRIVATE)
-            .getStringSet("sms_blocklist_patterns", emptySet()) ?: emptySet()
-        val isNameBlocklisted = blocklistPatterns.any { pat ->
-            val p = pat.lowercase().trim()
-            listOf(nameLabel.lowercase(), (senderHeader ?: "").lowercase()).any { ref ->
-                when {
-                    p.startsWith("*") && p.endsWith("*") && p.length > 2 -> ref.contains(p.substring(1, p.length - 1))
-                    p.startsWith("*") -> ref.endsWith(p.substring(1))
-                    p.endsWith("*") -> ref.startsWith(p.dropLast(1))
-                    else -> ref.contains(p)
-                }
-            }
-        }
-        if (isNameBlocklisted) return null
+        val patterns = blocklistPatterns(context)
+        if (matchesSmsBlocklist(nameLabel, patterns) || matchesSmsBlocklist(senderHeader ?: "", patterns)) return null
         val newAcObj = Account(name = nameLabel, balance = startBal, type = acType, lastFour = actualLast4)
         dao.insertAccount(newAcObj)
         return nameLabel

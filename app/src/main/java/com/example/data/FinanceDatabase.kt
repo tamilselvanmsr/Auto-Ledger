@@ -60,6 +60,8 @@ abstract class FinanceDatabase : RoomDatabase() {
 
         fun getDatabase(context: Context): FinanceDatabase {
             return INSTANCE ?: synchronized(this) {
+                // Checked again inside the lock: the app and SmsReceiver can both get here at once.
+                INSTANCE?.let { return it }
                 val instance = Room.databaseBuilder(
                     context.applicationContext,
                     FinanceDatabase::class.java,
