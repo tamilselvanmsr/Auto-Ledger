@@ -66,7 +66,7 @@ object SmsParser {
             return tryParseBalanceUpdate(cleanBody, lowerBody, senderId, smsTimestamp)
         }
         // Before the wallets below: some of CRED's senders are a wallet's, and its bill would become an expense.
-        if (BillSmsParser.parseBill(body, senderId) != null) { Log.d(TAG, "Excluded: a bill, handled by BillAutomation"); return null }
+        if (BillSmsParser.parseBill(body, senderId, smsTimestamp ?: System.currentTimeMillis()) != null) { Log.d(TAG, "Excluded: a bill, handled by BillAutomation"); return null }
         if (isBillDueSms(lowerBody))        { Log.d(TAG, "Excluded: bill-due"); return null }
         if (isPaymentRequestSms(lowerBody)) { Log.d(TAG, "Excluded: payment request"); return null }
         if (isUnconfirmedMoneyNotice(lowerBody)) { Log.d(TAG, "Excluded: no money has moved (AutoPay/scheduled notice)"); return null }
@@ -208,21 +208,21 @@ object SmsParser {
 
     /**
      * Reads an SMS the user chose to import although the filter skipped it. The user picks the account,
-     * so neither a known bank nor an account number is needed. Null when there's no amount.
+     * so the bank needn't be known. Null without an amount or an account number.
      */
     fun parseSkipped(body: String, senderId: String, smsTimestamp: Long): SmsParsingResult? {
         val cleanBody = body.replace("\\s+".toRegex(), " ").trim()
         val lowerBody = cleanBody.lowercase()
         val amount = extractAmount(lowerBody) ?: return null
-        val isCardPayment = BillSmsParser.parseCardPaymentWithoutNumber(body, senderId) != null
-        val type = if (isCardPayment) "INCOME" else inferType(lowerBody)
-        val title = if (isCardPayment) "Credit Card Payment" else extractPayeeTitle(cleanBody, lowerBody, body, type, inferSmsBankCode(senderId, cleanBody))
+        val accountRef = extractAccountRef(lowerBody) ?: return null
+        val type = inferType(lowerBody)
+        val title = extractPayeeTitle(cleanBody, lowerBody, body, type, inferSmsBankCode(senderId, cleanBody))
         return SmsParsingResult(
             title = title,
             amount = amount,
-            category = if (isCardPayment) ExpenseCategory.INCOME_OTHERS else inferCategory(type, title, lowerBody, amount),
+            category = inferCategory(type, title, lowerBody, amount),
             type = type,
-            accountRef = extractAccountRef(lowerBody),
+            accountRef = accountRef,
             parsedTimestamp = extractTimestampFromSms(cleanBody, smsTimestamp)
         )
     }

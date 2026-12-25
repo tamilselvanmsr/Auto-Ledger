@@ -1588,8 +1588,10 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         playDeleteSound()
     }
 
-    fun deleteUpcomingItem(item: RecurringTransaction) {
+    /** Deletes [item]. One that came from an SMS is added again by the next Scan Inbox, unless [neverAgain]. */
+    fun deleteUpcomingItem(item: RecurringTransaction, neverAgain: Boolean = false) {
         viewModelScope.launch {
+            if (neverAgain) com.example.utils.SmsBillKeys.neverAgain(getApplication(), item)
             repository.deleteRecurringTransaction(item.id)
             UpcomingReminders.cancel(getApplication(), item.id)
             playDeleteSound()
@@ -2830,8 +2832,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val upcoming = BillAutomation.process(getApplication(), db.financeDao(), billSms, since = cutoffTime)
-                upcoming.imported.forEach { newImportedFingerprints.add("${it.title}|${it.amount}|${it.type}|${it.timestamp}") }
-                matchedCount += upcoming.imported.size
 
                 if (newImportedFingerprints.isNotEmpty()) {
                     _recentlyImportedFingerprints.value = newImportedFingerprints

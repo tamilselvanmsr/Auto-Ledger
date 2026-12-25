@@ -31,9 +31,6 @@ data class MandateRegistration(
 object MandateImport {
     private const val PREFS = "finance_settings"
 
-    /** Mandates already added once, so a rescan doesn't bring back one the user edited or deleted. */
-    const val IMPORTED_PREF_KEY = "imported_mandate_keys"
-
     private const val AMOUNT = "(?:rs\\.?|inr|₹)?\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)"
     private const val DATE = "([0-9]{1,2})[/-]([0-9]{1,2})[/-]([0-9]{4}|[0-9]{2})\\b"
 
@@ -131,22 +128,26 @@ object MandateImport {
             if (account != null && (isSmsTrackingBlocked(account, blockedIds) || matchesSmsBlocklist(account.name, blockedPatterns))) return@withLock null
 
             val key = mandate.hubId ?: "${mandate.merchant}|${mandate.amount}|${mandate.frequency}|${mandate.startDate}"
-            val imported = prefs.getStringSet(IMPORTED_PREF_KEY, emptySet()) ?: emptySet()
-            if (key in imported) return@withLock null
+            val items = dao.getAllRecurringTransactionsSync()
+            if (SmsBillKeys.isTaken(context, key, items)) return@withLock null
 
             val category = applyMerchantRulesToCategory(mandate.merchant, "EXPENSE", loadMerchantCategoryRules(context)) ?: ExpenseCategory.BILLS.name
-            val item = toUpcomingItem(mandate, category, System.currentTimeMillis()) ?: return@withLock null
+            val planned = toUpcomingItem(mandate, category, System.currentTimeMillis()) ?: return@withLock null
+            // Added again after a delete: what was already marked paid stays paid.
+            val lastPaid = UpcomingSchedule.parseHistory(prefs.getString(UpcomingSchedule.HISTORY_PREF_KEY, "[]"))
+                .filter { it.title == planned.title && it.frequency == planned.frequency }.maxOfOrNull { it.dueDate } ?: 0L
+            val item = planned.copy(lastExecutedDate = maxOf(planned.lastExecutedDate, lastPaid))
             DemoData.clearIfActive(context, dao)   // the first real SMS import replaces the sample data
-            // A restored backup or a reinstall has the item but not the key.
-            val alreadyThere = dao.getAllRecurringTransactionsSync().any { existing ->
+            // A restored backup or a reinstall has the item but not the link to its SMS.
+            val alreadyThere = items.any { existing ->
                 val sameHubId = mandate.hubId != null && existing.note?.contains(mandate.hubId) == true
                 val sameBill = existing.title.equals(item.title, ignoreCase = true) &&
                     existing.amount == item.amount && existing.frequency == item.frequency
                 !existing.autoLog && (sameHubId || sameBill)
             }
-            if (!alreadyThere) dao.insertRecurringTransaction(item)
-            prefs.edit().putStringSet(IMPORTED_PREF_KEY, imported + key).apply()
-            item.takeIf { !alreadyThere }
+            if (alreadyThere) return@withLock null
+            SmsBillKeys.link(context, key, dao.insertRecurringTransactionReturningId(item))
+            item
         }
     }
 

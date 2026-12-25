@@ -75,12 +75,11 @@ class SmsReceiver : BroadcastReceiver() {
         }
     }
 
-    /** Bills, e-mandates and card payments in this SMS, and any Upcoming item the new record settles. */
+    /** Bills, e-mandates and payment confirmations in this SMS, and any Upcoming item its new record settles. */
     private suspend fun updateUpcoming(context: Context, body: String, sender: String, timestampMillis: Long) {
         val sms = IncomingSms(body, sender, timestampMillis, parsed = SmsParser.parseOffline(body, sender, timestampMillis) != null)
         val dao = FinanceDatabase.getDatabase(context).financeDao()
         val result = BillAutomation.process(context, dao, listOf(sms), since = timestampMillis - 4 * 24 * 60 * 60 * 1000L)
-        result.imported.forEach { saveReceiverFingerprint(context, "${it.title}|${it.amount}|${it.type}|${it.timestamp}") }
         result.messages.forEach { (title, message) -> appendPersistedNotification(context, title, message) }
         result.messages.lastOrNull()?.let { (title, message) ->
             withContext(Dispatchers.Main) { Toast.makeText(context, "$title: $message", Toast.LENGTH_LONG).show() }

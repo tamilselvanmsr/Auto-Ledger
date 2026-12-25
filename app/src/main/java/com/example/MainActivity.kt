@@ -15881,11 +15881,24 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
     }
 
     confirmDelete?.let { item ->
+        val fromSms = com.example.utils.BillMatcher.isFromSms(item)
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
             title = { Text("Delete \"${item.title}\"?", fontWeight = FontWeight.Bold, color = c.text) },
-            text = { Text("It's removed from Upcoming. Anything already marked done stays in Completed.", color = c.textSecondary, fontSize = 13.sp) },
+            text = {
+                Text(
+                    "It's removed from Upcoming. Anything already marked done stays in Completed." +
+                        if (fromSms) " It came from an SMS, so Scan Inbox adds it again unless you pick \"Don't add again\"." else "",
+                    color = c.textSecondary,
+                    fontSize = 13.sp
+                )
+            },
             confirmButton = {
+                if (fromSms) {
+                    TextButton(onClick = { viewModel.deleteUpcomingItem(item, neverAgain = true); confirmDelete = null }) {
+                        Text("Don't add again", color = c.expense)
+                    }
+                }
                 TextButton(onClick = { viewModel.deleteUpcomingItem(item); confirmDelete = null }) {
                     Text("Delete", color = c.expense, fontWeight = FontWeight.Bold)
                 }
@@ -15942,7 +15955,7 @@ private fun UpcomingRow(
         row.entry?.paidBy != null -> if (isIncome) "Received automatically · " else "Paid automatically · "
         else -> if (isIncome) "Received · " else "Paid · "
     }
-    val fromSms = row.item?.note?.let { it.startsWith(com.example.utils.BillMatcher.SMS_BILL_NOTE) || it.contains("SI Hub ID ") } == true
+    val fromSms = row.item?.let { com.example.utils.BillMatcher.isFromSms(it) } == true
     Row(
         modifier = Modifier
             .fillMaxWidth()

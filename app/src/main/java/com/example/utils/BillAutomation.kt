@@ -28,20 +28,22 @@ import kotlin.math.abs
 /** An SMS handed over after the transaction import; [parsed] = SmsParser recognised it. */
 data class IncomingSms(val body: String, val sender: String, val timestamp: Long, val parsed: Boolean)
 
-/** What [BillAutomation.process] did: messages for the notification centre, and the card payments it recorded. */
+/** What [BillAutomation.process] did, as title and message pairs for the notification centre. */
 class BillAutomationResult {
     val messages = mutableListOf<Pair<String, String>>()
-    val imported = mutableListOf<TransactionEntry>()
 }
+
+/** A payment that may settle an Upcoming item: a record, or a biller's confirmation SMS. */
+private data class Evidence(val key: String, val amount: Double, val timestamp: Long)
 
 /**
  * Keeps Upcoming up to date from SMS: adds bills and e-mandates, follows announced debits and
- * cancellations, and marks an item paid once its payment is recorded. Runs after the transaction
- * import, for one live SMS or a whole inbox scan, and gives the same result when run again.
+ * cancellations, and marks an item paid once its payment is recorded or the biller confirms it. Runs
+ * after the transaction import, for one live SMS or a whole inbox scan, and gives the same result when
+ * run again. It never creates a record: SmsParser does that, and only for SMS that name an account.
  */
 object BillAutomation {
     private const val PREFS = "finance_settings"
-    private const val BILL_KEYS = "imported_bill_keys"
     private const val REJECTED = "rejected_bill_matches"
     private const val ASKED = "asked_bill_matches"
     private const val ASK_ID_BASE = 7_200_000
@@ -64,8 +66,10 @@ object BillAutomation {
     private fun addToSet(context: Context, key: String, value: String) = prefs(context).edit().putStringSet(key, storedSet(context, key) + value).apply()
 
     /** Forgets what was already added or answered, for a clean restore. */
-    fun reset(context: Context) =
-        prefs(context).edit().remove(BILL_KEYS).remove(REJECTED).remove(ASKED).remove(MandateImport.IMPORTED_PREF_KEY).apply()
+    fun reset(context: Context) {
+        SmsBillKeys.reset(context)
+        prefs(context).edit().remove(REJECTED).remove(ASKED).apply()
+    }
 
     private fun matchKey(title: String, due: Long, txKey: String) = "$title|$due|$txKey"
 
@@ -85,7 +89,7 @@ object BillAutomation {
     ): BillAutomationResult = lock.withLock {
         val result = BillAutomationResult()
         val patterns = storedSet(context, "sms_blocklist_patterns")
-        val seenBills = mutableListOf<BillSms>()
+        val confirmations = mutableListOf<Pair<PaymentConfirmation, IncomingSms>>()
         val skipped = mutableListOf<SkippedSmsEntry>()
 
         // Oldest first: a bill before its payment, and a mandate before its cancellation.
@@ -102,22 +106,17 @@ object BillAutomation {
                 removeCancelledMandate(context, dao, sms, result, now)
                 continue
             }
-            val bill = BillSmsParser.parseBill(sms.body, sms.sender)
+            val bill = BillSmsParser.parseBill(sms.body, sms.sender, sms.timestamp)
             if (bill != null) {
-                seenBills += bill
                 addBill(context, dao, bill, result, now)
                 continue
             }
-            val notice = BillSmsParser.parseDebitNotice(sms.body, sms.sender)
+            val notice = BillSmsParser.parseDebitNotice(sms.body, sms.sender, sms.timestamp)
             if (notice != null) {
                 applyDebitNotice(context, dao, notice, result, now)
                 continue
             }
-            val payment = BillSmsParser.parseCardPaymentWithoutNumber(sms.body, sms.sender)
-            if (payment != null) {
-                importCardPayment(context, dao, sms, payment, seenBills, result, skipped)
-                continue
-            }
+            BillSmsParser.parseConfirmation(sms.body, sms.sender)?.let { confirmations += it to sms }
             val reason = SkippedSms.reasonFor(sms.body, sms.sender) ?: continue
             if (dao.countTransactionsWithSmsBody(sms.body) == 0) skipped += SkippedSmsEntry(sms.sender, sms.body, sms.timestamp, reason)
         }
@@ -125,6 +124,7 @@ object BillAutomation {
 
         mergeCardPayments(dao, since, now, result)
         settleBills(context, dao, now, result)
+        settleConfirmedBills(context, dao, confirmations, now, result)
         result
     }
 
@@ -140,7 +140,8 @@ object BillAutomation {
             if (account != null && isBlocked(context, account)) return
         }
         // The bank and an app such as CRED both send the same bill, sometimes a day apart.
-        val same = dao.getAllRecurringTransactionsSync().firstOrNull { item ->
+        val items = dao.getAllRecurringTransactionsSync()
+        val same = items.firstOrNull { item ->
             item.note?.startsWith(BillMatcher.SMS_BILL_NOTE) == true && abs(UpcomingSchedule.daysUntil(item.startDate, bill.dueDate)) <= SAME_BILL_DAYS &&
                 (if (bill.lastFour != null) BillMatcher.billedCardOf(item) == bill.lastFour else item.title.equals(bill.title, ignoreCase = true))
         }
@@ -151,10 +152,11 @@ object BillAutomation {
             }
             return
         }
-        val key = "${bill.lastFour ?: bill.title}|${bill.dueDate}"
-        if (key in storedSet(context, BILL_KEYS)) return // added before, then deleted by the user
+        val key = SmsBillKeys.billKey(bill.lastFour ?: bill.title, bill.dueDate)
+        if (SmsBillKeys.isTaken(context, key, items)) return // still there but edited, or not wanted
+        if (history(context).any { it.title == bill.title && it.dueDate == bill.dueDate }) return // paid, then deleted
         DemoData.clearIfActive(context, dao)
-        dao.insertRecurringTransaction(
+        val itemId = dao.insertRecurringTransactionReturningId(
             RecurringTransaction(
                 title = bill.title,
                 amount = bill.amount,
@@ -167,7 +169,7 @@ object BillAutomation {
                 note = listOfNotNull(BillMatcher.SMS_BILL_NOTE, bill.lastFour?.let { "Card ending $it" }).joinToString(", ")
             )
         )
-        addToSet(context, BILL_KEYS, key)
+        SmsBillKeys.link(context, key, itemId)
         result.messages += "Added to Upcoming" to "${bill.title}: ${money(bill.amount)}, due ${day(bill.dueDate)}."
     }
 
@@ -194,6 +196,7 @@ object BillAutomation {
 
     private suspend fun removeCancelledMandate(context: Context, dao: FinanceDao, sms: IncomingSms, result: BillAutomationResult, now: Long) {
         val hubId = BillSmsParser.hubIdIn(sms.body)
+        if (hubId != null) SmsBillKeys.neverAgain(context, hubId) // its registration SMS may still be in the inbox
         val items = dao.getAllRecurringTransactionsSync().filter { !it.autoLog && BillMatcher.hubIdOf(it) != null }
         val item = items.firstOrNull { hubId != null && BillMatcher.hubIdOf(it) == hubId }
         if (item != null) {
@@ -207,74 +210,9 @@ object BillAutomation {
 
     // ── Card payments ─────────────────────────────────────────────────────────
 
-    private suspend fun importCardPayment(
-        context: Context,
-        dao: FinanceDao,
-        sms: IncomingSms,
-        payment: CardPaymentSms,
-        seenBills: List<BillSms>,
-        result: BillAutomationResult,
-        skipped: MutableList<SkippedSmsEntry>
-    ) {
-        if (dao.countTransactionsWithSmsBody(sms.body) > 0) return
-        // The bill names the card: the same bank and amount, and paid in that bill's period.
-        val fromScan = seenBills.filter { bill ->
-            bill.isCard && (payment.bank == null || bill.bank == payment.bank) && BillMatcher.sameAmount(bill.amount, payment.amount) &&
-                BillMatcher.isWithinCardWindow(sms.timestamp, bill.dueDate)
-        }.mapNotNull { it.lastFour }
-        val fromUpcoming = dao.getAllRecurringTransactionsSync().filter { item ->
-            BillMatcher.sameAmount(item.amount, payment.amount) && BillMatcher.isWithinCardWindow(sms.timestamp, item.startDate) &&
-                (payment.bank == null || smsBankMatchesAccount(payment.bank, item.title))
-        }.mapNotNull { BillMatcher.billedCardOf(it) }
-        val billed = (fromScan + fromUpcoming).distinct()
-
-        val account = when {
-            billed.size == 1 -> accountFor(dao, billed[0], payment.bank) ?: newCard(context, dao, billed[0], payment.bank)
-            billed.isEmpty() && payment.bank != null ->
-                dao.getAllAccountsOnce().singleOrNull { it.type == "CREDIT_CARD" && smsBankMatchesAccount(payment.bank, it.name) }
-            else -> null
-        }
-        if (account == null) {
-            skipped += SkippedSmsEntry(sms.sender, sms.body, sms.timestamp, "Couldn't tell which card was paid")
-            return
-        }
-        if (isBlocked(context, account)) return
-        val alreadyRecorded = dao.getTransactionsBetween(sms.timestamp - 3 * BillMatcher.DAY_MS, sms.timestamp + 3 * BillMatcher.DAY_MS)
-            .any { BillMatcher.sameAmount(it.amount, payment.amount) && BillMatcher.isPaymentToCard(it, account.name) }
-        if (alreadyRecorded) return
-
-        val tx = TransactionEntry(
-            title = "Credit Card Payment",
-            amount = payment.amount,
-            category = applyMerchantRulesToCategory("Credit Card Payment", "INCOME", loadMerchantCategoryRules(context)) ?: ExpenseCategory.INCOME_OTHERS.name,
-            type = "INCOME",
-            smsSender = sms.sender,
-            smsBody = sms.body,
-            timestamp = sms.timestamp,
-            note = "[Acc: ${account.name}]"
-        )
-        dao.insertTransaction(tx)
-        // Like any card payment, it frees up its own amount. The limit quoted in the SMS isn't used.
-        val latestSync = dao.getLatestBalanceSyncTimestamp(account.name)
-        if (account.creditLimit > 0 && (latestSync == null || sms.timestamp > latestSync)) {
-            dao.updateAccountAvailableLimit(account.id, account.availableLimit + payment.amount)
-        }
-        result.imported += tx
-        result.messages += "Card payment recorded" to "${account.name}: ${money(payment.amount)}."
-    }
-
     private suspend fun accountFor(dao: FinanceDao, lastFour: String, bank: String?): Account? {
         val candidates = dao.getAllAccountsOnce().filter { it.lastFour == lastFour || it.name.contains(lastFour) }
         return candidates.firstOrNull { bank != null && smsBankMatchesAccount(bank, it.name) } ?: candidates.singleOrNull()
-    }
-
-    private suspend fun newCard(context: Context, dao: FinanceDao, lastFour: String, bank: String?): Account? {
-        if (bank == null) return null
-        val (type, name) = accountTypeAndLabelFor(SmsCardKind.CREDIT, smsDisplayBankName(bank), lastFour)
-        val account = Account(name = name, balance = 0.0, type = type, lastFour = lastFour)
-        if (isBlocked(context, account)) return null
-        dao.insertAccount(account)
-        return account
     }
 
     private fun isBlocked(context: Context, account: Account): Boolean =
@@ -286,7 +224,9 @@ object BillAutomation {
         val cards = dao.getAllAccountsOnce().filter { it.type == "CREDIT_CARD" }.associateBy { it.name }
         if (cards.isEmpty()) return
         val nearby = dao.getTransactionsBetween(since - 3 * BillMatcher.DAY_MS, now + BillMatcher.DAY_MS).toMutableList()
-        nearby.filter { it.timestamp >= since && it.type == "INCOME" && it.getAccountName() in cards && BillMatcher.isPaymentToCard(it, it.getAccountName()) }
+        // Only when the card's own SMS names the card.
+        nearby.filter { it.timestamp >= since && it.type == "INCOME" && it.smsBody?.let { body -> SmsParser.hasAccountReference(body) } == true }
+            .filter { it.getAccountName() in cards && BillMatcher.isPaymentToCard(it, it.getAccountName()) }
             .forEach { income ->
                 val card = income.getAccountName()
                 val debit = BillMatcher.debitBehindCardPayment(income, cards.getValue(card).lastFour, nearby, cards.keys) ?: return@forEach
@@ -312,7 +252,7 @@ object BillAutomation {
                 fun allowed(tx: TransactionEntry) = matchKey(item.title, due, BillMatcher.txKey(tx)) !in rejected
                 val certain = transactions.firstOrNull { BillMatcher.settles(it, item, due, card) && allowed(it) }
                 if (certain == null) {
-                    transactions.lastOrNull { BillMatcher.mightSettle(it, item, due, card) && allowed(it) }?.let { ask(context, item, due, it, now) }
+                    transactions.lastOrNull { BillMatcher.mightSettle(it, item, due, card) && allowed(it) }?.let { ask(context, item, due, evidenceOf(it), now) }
                 }
                 certain?.let { Triple(item, due, it) }
             }
@@ -326,10 +266,38 @@ object BillAutomation {
                         "${item.title}: ${money(tx.amount)}, due ${day(due)}. You can undo it under Completed in Upcoming."
                     marked = true
                 } else {
-                    ask(context, item, due, tx, now)
+                    ask(context, item, due, evidenceOf(tx), now)
                 }
             }
             if (!marked) return
+        }
+    }
+
+    private fun evidenceOf(tx: TransactionEntry) = Evidence(BillMatcher.txKey(tx), tx.amount, tx.timestamp)
+
+    /** Marks the bills that a biller's own SMS says are paid: a card bill by bank and amount, any other by name and amount. */
+    private suspend fun settleConfirmedBills(
+        context: Context,
+        dao: FinanceDao,
+        confirmations: List<Pair<PaymentConfirmation, IncomingSms>>,
+        now: Long,
+        result: BillAutomationResult
+    ) {
+        val rejected = storedSet(context, REJECTED)
+        for ((payment, sms) in confirmations) {
+            // By day, because the same SMS has a slightly different time when it arrives and in the inbox.
+            val key = "sms|${sms.body.hashCode()}|${UpcomingSchedule.startOfDay(sms.timestamp)}"
+            if (history(context).any { it.paidBy == key }) continue
+            val answers = openItems(dao).filter { (item, due) -> matchKey(item.title, due, key) !in rejected }
+                .groupBy { (item, due) -> BillMatcher.confirms(payment, sms.timestamp, item, due) }
+            val paid = answers[BillMatcher.Answer.PAID].orEmpty()
+            val (item, due) = paid.ifEmpty { answers[BillMatcher.Answer.ASK].orEmpty() }.minByOrNull { it.second } ?: continue
+            if (paid.size == 1) {
+                markPaid(context, dao, item, due, key, sms.timestamp)
+                result.messages += "Marked as paid" to "${item.title}: ${money(item.amount)}, due ${day(due)}. You can undo it under Completed in Upcoming."
+            } else {
+                ask(context, item, due, Evidence(key, payment.amounts.first(), sms.timestamp), now)
+            }
         }
     }
 
@@ -349,11 +317,10 @@ object BillAutomation {
         prefs(context).edit().putString(UpcomingSchedule.HISTORY_PREF_KEY, UpcomingSchedule.historyToJson(updated)).apply()
     }
 
-    /** Asks once, with a notification, whether the payment [tx] settles [item]. */
-    private fun ask(context: Context, item: RecurringTransaction, due: Long, tx: TransactionEntry, now: Long) {
-        val txKey = BillMatcher.txKey(tx)
-        val key = matchKey(item.title, due, txKey)
-        if (now - tx.timestamp > ASK_MAX_AGE_DAYS * BillMatcher.DAY_MS || key in storedSet(context, ASKED)) return
+    /** Asks once, with a notification, whether [payment] settles [item]. */
+    private fun ask(context: Context, item: RecurringTransaction, due: Long, payment: Evidence, now: Long) {
+        val key = matchKey(item.title, due, payment.key)
+        if (now - payment.timestamp > ASK_MAX_AGE_DAYS * BillMatcher.DAY_MS || key in storedSet(context, ASKED)) return
         try {
             UpcomingReminders.ensureChannel(context)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -365,10 +332,10 @@ object BillAutomation {
             fun action(name: String, code: Int) = PendingIntent.getBroadcast(
                 context, item.id * 2 + code,
                 Intent(context, BillActionReceiver::class.java).setAction(name)
-                    .putExtra(EXTRA_ITEM, item.id).putExtra(EXTRA_DUE, due).putExtra(EXTRA_TX, txKey).putExtra(EXTRA_TX_TIME, tx.timestamp),
+                    .putExtra(EXTRA_ITEM, item.id).putExtra(EXTRA_DUE, due).putExtra(EXTRA_TX, payment.key).putExtra(EXTRA_TX_TIME, payment.timestamp),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            val text = "A payment of ${money(tx.amount)} was recorded on ${day(tx.timestamp)}. " +
+            val text = "A payment of ${money(payment.amount)} was made on ${day(payment.timestamp)}. " +
                 "Does it settle ${item.title}, ${money(item.amount)}, due ${day(due)}?"
             val notification = NotificationCompat.Builder(context, UpcomingReminders.CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_popup_reminder)

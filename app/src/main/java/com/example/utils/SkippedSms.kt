@@ -34,9 +34,10 @@ object SkippedSms {
         val header = sender.trim().uppercase()
         if (!header.endsWith("-S") && !header.endsWith("-T")) return null
         if (!AMOUNT_REGEX.containsMatchIn(body) || !MONEY_MOVED_REGEX.containsMatchIn(body) || SmsParser.isNeverATransaction(body)) return null
+        // Without an account number it's never a record (a biller's confirmation, for example), so there's nothing to import.
+        if (!SmsParser.hasAccountReference(body)) return null
         SmsFilterUtility.exclusionWordIn(body)?.let { return "Contains \"$it\"" }
         return when {
-            !SmsParser.hasAccountReference(body) -> "No account or card number"
             inferSmsBankCode(sender, body) == "Bank" -> "Bank not recognised"
             else -> "Reads like an offer or a reminder"
         }
@@ -70,7 +71,7 @@ object SkippedSms {
         (0 until stored.length()).map { i ->
             val o = stored.getJSONObject(i)
             SkippedSmsEntry(o.getString("sender"), o.getString("body"), o.getLong("timestamp"), o.getString("reason"))
-        }
+        }.filter { SmsParser.hasAccountReference(it.body) } // v2.57 also listed SMS without an account number
     } catch (e: Exception) {
         Log.w("SkippedSms", "Couldn't read the skipped SMS list: ${e.message}")
         emptyList()

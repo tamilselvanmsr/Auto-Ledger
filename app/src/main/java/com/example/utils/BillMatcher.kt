@@ -14,7 +14,11 @@ object BillMatcher {
     private const val DAYS_AFTER_DUE = 10
     private const val PAYEE_DAYS = 5
     private const val WEEKLY_DAYS = 3
+    private const val NAMED_DAYS_BEFORE = 15
     private const val CARD_PAYMENT_TITLE = "Credit Card Payment"
+
+    /** Words in a bill's name that don't say whose bill it is. */
+    private val GENERIC_WORDS = setOf("bill", "bills", "payment", "pay", "monthly", "card", "credit", "due", "the", "for", "and", "ltd", "limited", "pvt")
 
     private val CARD_NOTE_REGEX = Regex("\\bCard ending ([0-9]{4})\\b")
     private val HUB_NOTE_REGEX = Regex("\\bSI Hub ID ([A-Za-z0-9]+)")
@@ -25,6 +29,9 @@ object BillMatcher {
     /** The card a bill from SMS is for. A mandate also names a card, but only as the one it's charged to. */
     fun billedCardOf(item: RecurringTransaction): String? =
         if (item.note?.startsWith(SMS_BILL_NOTE) == true) CARD_NOTE_REGEX.find(item.note)?.groupValues?.get(1) else null
+
+    /** Whether [item] was added from a bill or e-mandate SMS. */
+    fun isFromSms(item: RecurringTransaction): Boolean = isSmsBill(item) || hubIdOf(item) != null
 
     fun txKey(tx: TransactionEntry): String = "${tx.amount}|${tx.timestamp}"
 
@@ -57,8 +64,47 @@ object BillMatcher {
         }
         if (!sameAmount(tx.amount, item.amount)) return false
         if (billedCardOf(item) != null) return cardAccount != null && isPaymentToCard(tx, cardAccount) && isWithinCardWindow(tx.timestamp, due)
-        return tx.type == item.type && samePayee(tx.title, item.title) && abs(days) <= (if (weekly) WEEKLY_DAYS else PAYEE_DAYS)
+        return tx.type == item.type && samePayee(tx.title, item.title) && when {
+            weekly -> abs(days) <= WEEKLY_DAYS
+            isSmsBill(item) -> days in -DAYS_AFTER_DUE..CARD_DAYS_BEFORE
+            else -> abs(days) <= PAYEE_DAYS
+        }
     }
+
+    private fun isSmsBill(item: RecurringTransaction) = item.note?.startsWith(SMS_BILL_NOTE) == true
+
+    enum class Answer { PAID, ASK, NO }
+
+    /** Whether the biller's confirmation [payment], received at [timestamp], settles [item]'s occurrence due on [due]. */
+    fun confirms(payment: PaymentConfirmation, timestamp: Long, item: RecurringTransaction, due: Long): Answer {
+        if (item.type != "EXPENSE") return Answer.NO
+        val days = UpcomingSchedule.daysUntil(due, timestamp)
+        val sameAmount = payment.amounts.any { sameAmount(it, item.amount) }
+        val card = billedCardOf(item)
+        if (payment.isCardPayment) {
+            if (card == null || !isWithinCardWindow(timestamp, due)) return Answer.NO
+            if (payment.lastFour != null && payment.lastFour != card) return Answer.NO
+            if (payment.bank != null && !smsBankMatchesAccount(payment.bank, item.title)) return Answer.NO
+            return if (sameAmount) Answer.PAID else Answer.ASK
+        }
+        if (card != null) return Answer.NO
+        val inPeriod = when {
+            item.frequency == "WEEKLY" -> abs(days) <= WEEKLY_DAYS
+            isSmsBill(item) -> days in -DAYS_AFTER_DUE..CARD_DAYS_BEFORE
+            else -> days in -DAYS_AFTER_DUE..NAMED_DAYS_BEFORE
+        }
+        if (!inPeriod) return Answer.NO
+        // "BESCOM bill" and "Airtel Black" have to be named in the SMS, as whole words.
+        val name = words(item.title).filter { it.length >= 3 && it !in GENERIC_WORDS }
+        val named = name.count { it in words(payment.text) }
+        return when {
+            named == 0 -> Answer.NO
+            named == name.size -> if (sameAmount) Answer.PAID else Answer.ASK
+            else -> if (sameAmount) Answer.ASK else Answer.NO
+        }
+    }
+
+    private fun words(text: String): Set<String> = text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filterTo(mutableSetOf()) { it.isNotEmpty() }
 
     /** True when [tx] paid the right card in the right period but not the billed amount, e.g. the minimum due. */
     fun mightSettle(tx: TransactionEntry, item: RecurringTransaction, due: Long, cardAccount: String?): Boolean =

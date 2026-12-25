@@ -1,6 +1,7 @@
 package com.example.utils
 
 import java.util.Calendar
+import kotlin.math.abs
 
 /** A bill that is due, as read from a bill or statement SMS. */
 data class BillSms(
@@ -15,15 +16,25 @@ data class BillSms(
 /** An announced debit ("Rs.649 will be debited on 26-01-2027 …"). */
 data class DebitNotice(val amount: Double, val date: Long, val hubId: String?, val merchant: String?)
 
-/** A credit card payment confirmation that doesn't say which card it was for. */
-data class CardPaymentSms(val amount: Double, val bank: String?)
+/**
+ * "Your payment was received", from the biller. It can settle an Upcoming bill but is never a record:
+ * the money left some bank or wallet, whose own SMS is the record (and may cover only part of the amount).
+ */
+data class PaymentConfirmation(
+    val text: String,
+    val amounts: List<Double>, // the bill, and sometimes the total with a fee
+    val isCardPayment: Boolean,
+    val bank: String?,
+    val lastFour: String?
+)
 
 /** Reads the SMS about bills that SmsParser leaves out because they aren't transactions by themselves. */
 object BillSmsParser {
     private const val MONTHS = "jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec"
     private const val DATE = "(?:([0-9]{1,2})[/-]([0-9]{1,2})[/-]([0-9]{4}|[0-9]{2})" +
         "|([0-9]{1,2})(?:st|nd|rd|th)?[\\s/-]*((?:$MONTHS)[a-z]*)[\\s,/-]*([0-9]{4}|[0-9]{2})" +
-        "|((?:$MONTHS)[a-z]*)\\s+([0-9]{1,2})(?:st|nd|rd|th)?,?\\s+([0-9]{4}))\\b"
+        "|((?:$MONTHS)[a-z]*)\\s+([0-9]{1,2})(?:st|nd|rd|th)?,?\\s+([0-9]{4})" +
+        "|([0-9]{1,2})(?:st|nd|rd|th)?[\\s-]*((?:$MONTHS)[a-z]*))\\b(?!:[0-9])" // "15-Dec"; a time after it isn't its year
 
     private fun regex(pattern: String) = Regex(pattern, RegexOption.IGNORE_CASE)
 
@@ -36,6 +47,7 @@ object BillSmsParser {
     private val MINIMUM_REGEX = regex("\\bmin(?:imum)?\\b")
     private val LAST_FOUR_REGEX = regex("(?:[x*]{2,}[\\s-]*|\\bending\\s+(?:with\\s+|in\\s+|at\\s+)?|\\bcard\\s+(?:no\\.?\\s*)?)([0-9]{4})\\b")
     private val BILLER_REGEXES = listOf(
+        regex("^([a-z][a-z0-9 &.]{1,28}?)\\s+bill\\s*:"),
         regex("\\bbill\\s+(?:for|from)\\s+(?:your\\s+)?([a-z][a-z0-9 &.]{1,28}?)\\s*(?:\\b(?:has|is|of|for|a/c|account|no|number|dated|with)\\b|[(:,]|[0-9])"),
         regex("\\byour\\s+([a-z][a-z0-9 &.]{1,28}?)\\s+(?:bill|emi|premium)\\b")
     )
@@ -46,7 +58,11 @@ object BillSmsParser {
     private val MANDATE_CANCELLED_REGEX = regex(
         "\\bmandate\\b.*\\b(?:has\\s+been|is|was)\\s+(?:successfully\\s+)?(?:cancell?ed|revoked|deactivated|deleted)\\b"
     )
-    private val CARD_PAYMENT_FAILED_REGEX = regex("\\b(?:not\\s+(?:been\\s+)?received|failed|declined|reversed|unsuccessful|returned|bounced)\\b")
+    private val CONFIRMED_REGEX = regex(
+        "\\bpayment\\b.{0,80}\\b(?:received|successful|successfully|credited|processed|completed)\\b|\\breceived\\b.{0,40}\\bpayment\\b"
+    )
+    private val TO_CREDIT_CARD_REGEX = regex("\\b(?:to|towards|for|on|in)\\s+(?:your\\s+|the\\s+)?(?:[a-z]+\\s+){0,3}credit\\s*card\\b")
+    private val PAYMENT_FAILED_REGEX = regex("\\b(?:not\\s+(?:been\\s+)?received|failed|declined|reversed|unsuccessful|returned|bounced)\\b")
 
     private val BANK_NAMES = listOf(
         "sbi" to "SBI", "hdfc" to "HDFC", "icici" to "ICICI", "axis" to "AXIS", "kotak" to "KOTAK", "indusind" to "INDUS",
@@ -71,16 +87,18 @@ object BillSmsParser {
     private fun amount(match: MatchResult): Double? = match.groupValues[1].replace(",", "").toDoubleOrNull()?.takeIf { it > 0 }
 
     /** The bill described by an SMS with an amount and a due date, or null for anything else (payments included). */
-    fun parseBill(body: String, sender: String?): BillSms? {
+    fun parseBill(body: String, sender: String?, smsTimestamp: Long = System.currentTimeMillis()): BillSms? {
         if (!isBusinessSender(sender)) return null
         val text = clean(body)
-        val due = dateIn(DUE_DATE_REGEX, text) ?: return null
+        val due = dateIn(DUE_DATE_REGEX, text, smsTimestamp) ?: return null
         if (MONEY_MOVED_REGEX.containsMatchIn(NOT_PAID_YET_REGEX.replace(text, " "))) return null
         val amount = billAmount(text) ?: return null
 
         val lower = text.lowercase()
         val lastFour = LAST_FOUR_REGEX.find(text)?.groupValues?.get(1)
-        val isCard = lower.contains("credit card") || (Regex("\\bcard\\b").containsMatchIn(lower) && !lower.contains("debit card") && lastFour != null)
+        // Named before the amount or with its number: a later "credit card" may be an advert ("cashback with Axis Bank Credit Card").
+        val beforeAmount = lower.substring(0, AMOUNT_REGEX.find(text)?.range?.first ?: 0)
+        val isCard = beforeAmount.contains("credit card") || (Regex("\\bcard\\b").containsMatchIn(lower) && !lower.contains("debit card") && lastFour != null)
         // An app such as CRED sends bills for any bank, so the bank named in the text comes first.
         val bank = bankNamedIn(text) ?: bankOfSender(sender, text)
         val title = when {
@@ -109,43 +127,53 @@ object BillSmsParser {
     }
 
     /** An announced debit, used to keep an existing Upcoming bill's amount and date right. */
-    fun parseDebitNotice(body: String, sender: String?): DebitNotice? {
+    fun parseDebitNotice(body: String, sender: String?, smsTimestamp: Long = System.currentTimeMillis()): DebitNotice? {
         if (!isBusinessSender(sender)) return null
         val text = clean(body)
         if (!NOTICE_REGEX.containsMatchIn(text)) return null
         val amount = AMOUNT_REGEX.find(text)?.let { amount(it) } ?: return null
-        val date = dateIn(NOTICE_DATE_REGEX, text) ?: return null
+        val date = dateIn(NOTICE_DATE_REGEX, text, smsTimestamp) ?: return null
         return DebitNotice(amount, date, HUB_ID_REGEX.find(text)?.groupValues?.get(1), MERCHANT_REGEX.find(text)?.groupValues?.get(1)?.trim())
     }
 
-    /** "We have received payment of Rs.X via BBPS & the same has been credited to your SBI Credit Card." */
-    fun parseCardPaymentWithoutNumber(body: String, sender: String?): CardPaymentSms? {
+    /** "We have received payment of Rs.X … credited to your SBI Credit Card", "Your BESCOM bill payment of Rs.X is successful". */
+    fun parseConfirmation(body: String, sender: String?): PaymentConfirmation? {
         if (!isBusinessSender(sender)) return null
         val text = clean(body)
-        val lower = text.lowercase()
-        if (!lower.contains("credit card") || !lower.contains("payment") || !lower.contains("received")) return null
-        if (CARD_PAYMENT_FAILED_REGEX.containsMatchIn(text) || SmsParser.isNeverATransaction(body) || SmsParser.hasAccountReference(body)) return null
-        val amount = AMOUNT_REGEX.find(text)?.let { amount(it) } ?: return null
-        return CardPaymentSms(amount, bankOfSender(sender, text) ?: bankNamedIn(text))
+        if (!CONFIRMED_REGEX.containsMatchIn(text) || PAYMENT_FAILED_REGEX.containsMatchIn(text) || SmsParser.isNeverATransaction(body)) return null
+        // The available limit in a card's SMS isn't an amount that was paid.
+        val amounts = AMOUNT_REGEX.findAll(text).filter { match ->
+            !text.substring(0, match.range.first).takeLast(30).contains("limit", ignoreCase = true)
+        }.mapNotNull { amount(it) }.toList()
+        if (amounts.isEmpty()) return null
+        val isCard = TO_CREDIT_CARD_REGEX.containsMatchIn(text)
+        return PaymentConfirmation(
+            text = text,
+            amounts = amounts,
+            isCardPayment = isCard,
+            bank = if (isCard) bankOfSender(sender, text) ?: bankNamedIn(text) else null,
+            lastFour = if (isCard) LAST_FOUR_REGEX.find(text)?.groupValues?.get(1) else null
+        )
     }
 
     fun isMandateCancellation(body: String, sender: String?): Boolean = isBusinessSender(sender) && MANDATE_CANCELLED_REGEX.containsMatchIn(clean(body))
 
     fun hubIdIn(body: String): String? = HUB_ID_REGEX.find(clean(body))?.groupValues?.get(1)
 
-    /** The date found by [regex] (which ends in [DATE]), as the start of that day. */
-    private fun dateIn(regex: Regex, text: String): Long? {
+    /** The date found by [regex] (which ends in [DATE]), as the start of that day. Without a year, it's the one nearest to the SMS. */
+    private fun dateIn(regex: Regex, text: String, smsTimestamp: Long): Long? {
         val g = regex.find(text)?.groupValues ?: return null
         fun monthOf(name: String) = MONTHS.split("|").indexOf(name.take(3).lowercase()) + 1
         val (day, month, year) = when {
             g[1].isNotEmpty() -> Triple(g[1].toInt(), g[2].toInt(), g[3].toInt())
             g[4].isNotEmpty() -> Triple(g[4].toInt(), monthOf(g[5]), g[6].toInt())
-            else -> Triple(g[8].toInt(), monthOf(g[7]), g[9].toInt())
+            g[7].isNotEmpty() -> Triple(g[8].toInt(), monthOf(g[7]), g[9].toInt())
+            else -> Triple(g[10].toInt(), monthOf(g[11]), null)
         }
         if (day !in 1..31 || month !in 1..12) return null
-        return Calendar.getInstance().apply {
-            clear()
-            set(if (year < 100) 2000 + year else year, month - 1, day)
-        }.timeInMillis
+        fun dayIn(y: Int) = Calendar.getInstance().apply { clear(); set(y, month - 1, day) }.timeInMillis
+        if (year != null) return dayIn(if (year < 100) 2000 + year else year)
+        val smsYear = Calendar.getInstance().apply { timeInMillis = smsTimestamp }.get(Calendar.YEAR)
+        return (smsYear - 1..smsYear + 1).map { dayIn(it) }.minBy { abs(it - smsTimestamp) }
     }
 }

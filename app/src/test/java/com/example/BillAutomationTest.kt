@@ -14,6 +14,7 @@ import com.example.utils.BillMatcher
 import com.example.utils.BillSmsParser
 import com.example.utils.IncomingSms
 import com.example.utils.SkippedSms
+import com.example.utils.SmsBillKeys
 import com.example.utils.SmsParser
 import com.example.utils.UpcomingSchedule
 import com.example.utils.isDuplicateImportedTransaction
@@ -41,6 +42,11 @@ class BillAutomationTest {
         "Tap on the link to pay: https://example.com/pay and avoid late payment fees. - CRED"
     private val paymentBody = "We have received payment of Rs.36,597.00 via BBPS & the same has been credited to your SBI Credit Card. " +
         "Your available limit is Rs.364,521.99."
+
+    private val bescomBody = "Your BESCOM bill payment of Rs. 1515.00 is successful. Total amount paid: Rs. 1540.03 including convenience fee (if any). " +
+        "Click on the link for more details"
+    private val airtelBody = "Hi Customer, we have received a payment of Rs. 487.64 for your Airtel Black ID 10000000000000. " +
+        "To download the payment receipt, click https://example.com"
 
     private fun time(y: Int, m: Int, d: Int, h: Int = 0): Long = Calendar.getInstance().apply { clear(); set(y, m - 1, d, h, 0, 0) }.timeInMillis
 
@@ -100,39 +106,47 @@ class BillAutomationTest {
         assertNull(BillSmsParser.parseBill("Your Airtel bill of Rs.1,179 is due on 05/01/2027.", "+919876543210"))
     }
 
-    @Test fun `a card payment that names no card is recognised`() {
-        val payment = BillSmsParser.parseCardPaymentWithoutNumber(paymentBody, "VM-SBICRD-S")
-        assertEquals(36597.0, payment!!.amount, 0.001)
-        assertEquals("SBI", payment.bank)
-        assertNull(BillSmsParser.parseCardPaymentWithoutNumber(paymentBody.replace("have received", "have not received"), "VM-SBICRD-S"))
+    @Test fun `payment confirmations are read without the card's limit`() {
+        val card = BillSmsParser.parseConfirmation(paymentBody, "VM-SBICRD-S")!!
+        assertTrue(card.isCardPayment)
+        assertEquals("SBI", card.bank)
+        assertEquals(listOf(36597.0), card.amounts)
+        assertNull(BillSmsParser.parseConfirmation(paymentBody.replace("have received", "have not received"), "VM-SBICRD-S"))
+        val power = BillSmsParser.parseConfirmation(bescomBody, "JX-TATANU-S")!!
+        assertFalse(power.isCardPayment)
+        assertEquals(listOf(1515.0, 1540.03), power.amounts)
+        assertNotNull(BillSmsParser.parseConfirmation(airtelBody, "AD-AIRBIL-S"))
     }
 
     // ── From the bill to "paid" ───────────────────────────────────────────────
 
-    @Test fun `the bill gives the card, and its payment marks it paid`() = withDao { dao ->
+    @Test fun `a card payment without a number settles its bill but is never a record`() = withDao { dao ->
         dao.addCard(limit = 400000.0, available = 300000.0)
-        dao.addCard("SBI CC ·9999", "9999")
         // Newest first, as an inbox scan reads them.
-        val result = BillAutomation.process(app, dao, listOf(paymentSms, billSms), since, now)
-
-        val tx = dao.getAllTransactionsOnce().single()
-        assertEquals("INCOME", tx.type)
-        assertEquals("SBI CC ·1234", tx.getAccountName())
-        assertEquals(1, result.imported.size)
-        // The payment's own amount is freed up. The limit quoted in the SMS isn't used.
-        assertEquals(336597.0, dao.getAccountByName("SBI CC ·1234")!!.availableLimit, 0.001)
-
-        val item = dao.getAllRecurringTransactionsSync().single()
-        assertEquals(36597.0, item.amount, 0.001)
-        assertNull("paid", UpcomingSchedule.nextDue(item))
-        assertEquals(BillMatcher.txKey(tx), history().single().paidBy)
+        BillAutomation.process(app, dao, listOf(paymentSms, billSms), since, now)
+        assertTrue(dao.getAllTransactionsOnce().isEmpty())
+        assertEquals(300000.0, dao.getAccountByName("SBI CC ·1234")!!.availableLimit, 0.001)
+        assertTrue(SkippedSms.entries.value.isEmpty())
+        assertNull("paid", UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
+        assertNotNull(history().single().paidBy)
 
         // Scanning again changes nothing.
         val again = BillAutomation.process(app, dao, listOf(paymentSms, billSms), since, now)
         assertEquals(emptyList<Pair<String, String>>(), again.messages)
-        assertEquals(1, dao.getAllTransactionsOnce().size)
         assertEquals(1, dao.getAllRecurringTransactionsSync().size)
         assertEquals(1, history().size)
+    }
+
+    @Test fun `a card payment split over two accounts still settles the bill and leaves the bank debit alone`() = withDao { dao ->
+        dao.addCard()
+        val debit = TransactionEntry(
+            title = "Cred Club", amount = 36591.0, category = "OTHERS", type = "EXPENSE", timestamp = time(2027, 1, 5, 10),
+            smsBody = "A/c *2045 debited Rs.36591.00 to CRED club", note = "[Acc: Indian Bank ·2045]"
+        )
+        dao.insertTransaction(debit)
+        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
+        assertEquals(debit, dao.getAllTransactionsOnce().single().copy(id = 0))
+        assertNull(UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
     }
 
     @Test fun `an undone match isn't made again`() = withDao { dao ->
@@ -146,26 +160,62 @@ class BillAutomationTest {
         assertEquals(time(2027, 1, 7), UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
     }
 
-    @Test fun `without a bill, a payment is never guessed between two cards`() = withDao { dao ->
-        dao.addCard()
-        dao.addCard("SBI CC ·9999", "9999")
-        BillAutomation.process(app, dao, listOf(paymentSms), since, now)
+    private fun planned(title: String, amount: Double, due: Long, frequency: String = "MONTHLY") = RecurringTransaction(
+        title = title, amount = amount, category = "BILLS", type = "EXPENSE", frequency = frequency, startDate = due,
+        endDate = if (frequency == UpcomingSchedule.ONCE) due else Long.MAX_VALUE, autoLog = false
+    )
+
+    @Test fun `BESCOM and Airtel Black confirmations mark those bills paid`() = withDao { dao ->
+        dao.insertRecurringTransaction(planned("BESCOM bill", 1515.0, time(2026, 12, 15)))
+        dao.insertRecurringTransaction(planned("Airtel Black", 487.64, time(2026, 12, 12)))
+        dao.insertRecurringTransaction(planned("Airtel Broadband", 1179.0, time(2026, 12, 12)))
+        val sms = listOf(
+            IncomingSms(bescomBody, "JX-TATANU-S", time(2026, 12, 10, 9), parsed = false),
+            IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
+        )
+        repeat(2) { BillAutomation.process(app, dao, sms, since, time(2026, 12, 10, 10)) }
+        val due = dao.getAllRecurringTransactionsSync().associate { it.title to UpcomingSchedule.nextDue(it) }
+        assertEquals(time(2027, 1, 15), due["BESCOM bill"])
+        assertEquals(time(2027, 1, 12), due["Airtel Black"])
+        assertEquals(time(2026, 12, 12), due["Airtel Broadband"])
         assertTrue(dao.getAllTransactionsOnce().isEmpty())
-        assertEquals("Couldn't tell which card was paid", SkippedSms.entries.value.single().reason)
+        assertTrue("nothing to import without an account number", SkippedSms.entries.value.isEmpty())
     }
 
-    @Test fun `without a bill, the bank's only card is used`() = withDao { dao ->
-        dao.addCard()
-        dao.addCard("HDFC CC ·4321", "4321")
-        BillAutomation.process(app, dao, listOf(paymentSms), since, now)
-        assertEquals("SBI CC ·1234", dao.getAllTransactionsOnce().single().getAccountName())
+    @Test fun `a confirmation needs the name and the amount, or it asks`() {
+        val at = time(2026, 12, 10)
+        val payment = BillSmsParser.parseConfirmation(bescomBody, "JX-TATANU-S")!!
+        fun answer(title: String, amount: Double, due: Long = time(2026, 12, 15)) = BillMatcher.confirms(payment, at, planned(title, amount, due), due)
+        assertEquals(BillMatcher.Answer.PAID, answer("Bescom", 1515.0))
+        assertEquals(BillMatcher.Answer.PAID, answer("Bescom", 1540.03))
+        assertEquals(BillMatcher.Answer.ASK, answer("Bescom", 1400.0))
+        assertEquals(BillMatcher.Answer.ASK, answer("Bescom Electricity", 1515.0))
+        assertEquals(BillMatcher.Answer.NO, answer("House Rent", 1515.0))
+        assertEquals(BillMatcher.Answer.NO, answer("Bescom", 1515.0, time(2027, 1, 15)))
+    }
+
+    @Test fun `a deleted SMS bill comes back with a scan unless it isn't wanted`() = withDao { dao ->
+        val before = time(2026, 12, 21)
+        BillAutomation.process(app, dao, listOf(billSms), since, before)
+        val first = dao.getAllRecurringTransactionsSync().single()
+        dao.updateRecurringTransaction(first.copy(title = "My card", note = null, startDate = time(2027, 1, 20)))
+        BillAutomation.process(app, dao, listOf(billSms), since, before)
+        assertEquals("an edited bill isn't doubled", 1, dao.getAllRecurringTransactionsSync().size)
+
+        dao.deleteRecurringTransactionById(first.id)
+        BillAutomation.process(app, dao, listOf(billSms), since, before)
+        val second = dao.getAllRecurringTransactionsSync().single()
+
+        SmsBillKeys.neverAgain(app, second)
+        dao.deleteRecurringTransactionById(second.id)
+        BillAutomation.process(app, dao, listOf(billSms), since, before)
+        assertTrue(dao.getAllRecurringTransactionsSync().isEmpty())
     }
 
     @Test fun `a part payment doesn't mark the bill paid`() = withDao { dao ->
         dao.addCard()
         val part = paymentSms.copy(body = paymentBody.replace("36,597.00", "5,000.00"))
         BillAutomation.process(app, dao, listOf(billSms, part), since, now)
-        assertEquals(1, dao.getAllTransactionsOnce().size)
         assertEquals(time(2027, 1, 7), UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
     }
 
@@ -180,6 +230,46 @@ class BillAutomationTest {
         BillAutomation.reset(app)
         BillAutomation.process(app, dao, listOf(billSms), since, time(2027, 2, 1))
         assertTrue(dao.getAllRecurringTransactionsSync().isEmpty())
+    }
+
+    @Test fun `Airtel Black and ACT Fibernet bills are added, and their payments settle them`() = withDao { dao ->
+        val airtelBill = IncomingSms(
+            "Airtel Black Bill: Your bill for 10000000000000 dated 03-Dec-2026 is ready.\nBill Amount: Rs. 587.64 (incl. tax) | Due By: 13-Dec-2026\n" +
+                "If you pay after the due date: Rs. 687.64 (incl. late payment charges).\nBill Breakdown:\nCharges for this month: Rs. 587.64(incl. tax)\n" +
+                "Plan Rental: Rs. 498.00\nTax: Rs. 89.64\n" +
+                "View your bill & get up to 25% cashback on Airtel Black payments with Airtel Axis Bank Credit Card. Visit https://example.com",
+            "AD-AIRBIL-S", time(2026, 12, 3, 9), parsed = false
+        )
+        val actBill = IncomingSms(
+            "Your ACT Fibernet bill of Rs. 914.50 is ready. Pay by 15-Dec to avoid late charges: https://example.com - Tata Neu",
+            "JX-TATANU-S", time(2026, 12, 5, 9), parsed = false
+        )
+        val bills = listOf(airtelBill, actBill)
+        bills.forEach { assertNull(SmsParser.parseOffline(it.body, it.sender, it.timestamp)) }
+        BillAutomation.process(app, dao, bills, since, time(2026, 12, 5, 10))
+        fun summary(items: List<RecurringTransaction>) = items.map { Triple(it.title, it.amount, UpcomingSchedule.nextDue(it)) }.toSet()
+        assertEquals(
+            setOf(Triple("Airtel Black", 587.64, time(2026, 12, 13)), Triple("ACT Fibernet", 914.5, time(2026, 12, 15))),
+            summary(dao.getAllRecurringTransactionsSync())
+        )
+        val actPaid = IncomingSms(
+            "Your ACT Fibernet bill payment of Rs. 914.50 is successful. Total amount paid: Rs. 929.6 including convenience fee (if any). " +
+                "Click on the link for more details: https://example.com - Tata Neu",
+            "JX-TATANU-S", time(2026, 12, 8, 9), parsed = false
+        )
+        // Airtel's payment is for less than its bill, so that one is asked about rather than marked.
+        val airtelPaid = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
+        BillAutomation.process(app, dao, bills + actPaid + airtelPaid, since, time(2026, 12, 8, 10))
+        assertEquals(
+            setOf(Triple("Airtel Black", 587.64, time(2026, 12, 13)), Triple("ACT Fibernet", 914.5, null)),
+            summary(dao.getAllRecurringTransactionsSync())
+        )
+        assertTrue(dao.getAllTransactionsOnce().isEmpty())
+    }
+
+    @Test fun `a due date without a year is the nearest one`() {
+        val body = "Your ACT Fibernet bill of Rs. 914.50 is ready. Pay by 5-Jan to avoid late charges."
+        assertEquals(time(2027, 1, 5), BillSmsParser.parseBill(body, "JX-TATANU-S", time(2026, 12, 26))!!.dueDate)
     }
 
     // ── Repeating items and mandates ──────────────────────────────────────────
@@ -227,6 +317,12 @@ class BillAutomationTest {
 
     // ── Card payment and bank debit ───────────────────────────────────────────
 
+    /** The record SmsParser makes from a card payment SMS that names the card. */
+    private val cardPaymentRecord = TransactionEntry(
+        title = "Credit Card Payment", amount = 36597.0, category = "INCOME_OTHERS", type = "INCOME", timestamp = time(2027, 1, 5, 11),
+        smsBody = "Payment of Rs.36,597.00 received towards your SBI Credit Card ending 1234", note = "[Acc: SBI CC ·1234]"
+    )
+
     @Test fun `a card payment and its bank debit become one transfer`() = withDao { dao ->
         dao.addCard()
         dao.insertAccount(Account(name = "Indian Bank ·2045", balance = 0.0, type = "BANK", lastFour = "2045"))
@@ -236,7 +332,8 @@ class BillAutomationTest {
                 smsBody = "A/c *2045 debited Rs.36597.00 to CRED club", note = "[Acc: Indian Bank ·2045]"
             )
         )
-        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
+        dao.insertTransaction(cardPaymentRecord)
+        BillAutomation.process(app, dao, listOf(billSms), since, now)
         val transfer = dao.getAllTransactionsOnce().single()
         assertEquals("TRANSFER", transfer.type)
         assertEquals("Indian Bank ·2045", transfer.getAccountName())
@@ -244,7 +341,7 @@ class BillAutomationTest {
         assertNull("still settles the bill", UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
         // A rescan recognises the card's SMS although its own record is gone.
         assertTrue(isDuplicateImportedTransaction(transfer, "card SMS", "Credit Card Payment", 36597.0, "INCOME", paymentSms.timestamp, null, "SBI CC ·1234"))
-        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
+        BillAutomation.process(app, dao, listOf(billSms), since, now)
         assertEquals(1, dao.getAllTransactionsOnce().size)
     }
 
@@ -256,7 +353,8 @@ class BillAutomationTest {
                 smsBody = "A/c *2045 debited Rs.36597.00 to Jeweller", note = "[Acc: Indian Bank ·2045]"
             )
         )
-        BillAutomation.process(app, dao, listOf(billSms, paymentSms), since, now)
+        dao.insertTransaction(cardPaymentRecord)
+        BillAutomation.process(app, dao, listOf(billSms), since, now)
         assertEquals(setOf("EXPENSE", "INCOME"), dao.getAllTransactionsOnce().map { it.type }.toSet())
     }
 
