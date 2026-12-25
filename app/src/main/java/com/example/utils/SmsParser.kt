@@ -686,6 +686,13 @@ object SmsParser {
         return if (titled.length <= 45) titled else titled.take(45).substringBeforeLast(' ')
     }
 
+    /** A labelled payee, as in SBI Card's e-mandate SMS: "Details: Merchant: ANTHROPICCLAUDESUB SiHub ID: …". */
+    private val LABELLED_MERCHANT_REGEX = Regex(
+        "\\bmerchant(?:\\s+name)?\\s*:\\s*([a-z0-9][^,;:]*?)\\s*" +
+            "(?:[,;]|\\.(?:\\s|$)|\\b(?:si[\\s-]?hub|trxn|txn|transaction|ref|date|time|amount|description|card)\\b|$)",
+        RegexOption.IGNORE_CASE
+    )
+
     private fun extractPayeeTitle(cleanBodyRaw: String, lowerBodyRaw: String, rawBodyRaw: String, type: String, bankName: String): String {
         val cleanBody = stripTrailingBoilerplate(cleanBodyRaw)
         val lowerBody = cleanBody.lowercase()
@@ -695,6 +702,12 @@ object SmsParser {
         // banks truncate the domain in the SMS (e.g. "7010629253@p.")
         Pattern.compile("\\b([a-zA-Z0-9.\\-_]+@[a-zA-Z0-9]{1,})\\b").matcher(cleanBody).let { m ->
             if (m.find()) return m.group(1) ?: ""
+        }
+
+        // A "Merchant: X" label names the payee outright; the preposition search below would find
+        // "to your SBI Credit Card" first.
+        LABELLED_MERCHANT_REGEX.find(cleanBody)?.groupValues?.get(1)?.trim()?.takeIf { it.length in 3..45 }?.let { name ->
+            return name.lowercase().split(" ").joinToString(" ") { w -> w.replaceFirstChar { it.titlecase() } }
         }
 
         // Priority 2: the sender of a "NEFT/IMPS/RTGS Cr-<IFSC>-<sender>-..." credit — the generic
@@ -1018,6 +1031,7 @@ object SmsParser {
         val patterns = listOf(
             "\\bupi\\s*ref(?:erence)?(?:\\s*no)?[:\\s-]+([a-z0-9]+)\\b",
             "\\bref(?:erence)?\\s*(?:no|num|number)?\\.?\\s*[:\\s-]+([a-z0-9]+)\\b",
+            "\\bref\\.\\s*(?:no|num|number)\\.?\\s*[:\\s-]+([a-z0-9]+)\\b",   // "Trxn. Ref. No.: 123456789012"
             "\\btxn(?:\\s*id)?[:\\s-]+([a-z0-9]+)\\b",
             "\\btransaction\\s*id[:\\s-]+([a-z0-9]+)\\b",
             "\\bimps[:\\s-/]+([a-z0-9]+)\\b",

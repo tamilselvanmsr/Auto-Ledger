@@ -32,6 +32,7 @@ import com.example.utils.smsDisplayBankName
 import com.example.utils.SmsCardKind
 import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
+import com.example.utils.MandateImport
 import com.example.utils.SmsParser
 import com.example.utils.isDuplicateImportedTransaction
 import com.example.utils.MerchantCategoryRule
@@ -2058,6 +2059,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _merchantCategoryRules.value = emptyList()
         saveMerchantCategoryRules(emptyList())
         saveUpcomingHistory(emptyList())
+        prefs.edit().remove(MandateImport.IMPORTED_PREF_KEY).apply()
     }
 
     /** Reads a backup from a URI with completion callback (SAF-based restore). Auto-detects JSON vs CSV. */
@@ -2479,6 +2481,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 // From the database, not the screens' flow, which may be empty (just opened) or still hold the samples cleared above.
                 val projectedTransactions = repository.getAllTransactionsOnce().toMutableList()
                 val duplicateIndex = TransactionDuplicateIndex(projectedTransactions)
+                var upcomingAdded = 0   // bills from e-mandate registration SMS
                 // Bug 2: clear stale cache so deleted accounts can be recreated
                 createdAccountsCache.clear()
                 if (cursor != null) {
@@ -2507,6 +2510,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
                     for ((body, sender, smsDate) in allRawSms) {
                         val parsed = SmsParser.parseOffline(body, sender, smsDate)
+                        if (parsed == null && MandateImport.importIfMandate(getApplication(), db.financeDao(), body, sender, smsDate) != null) {
+                            upcomingAdded++
+                        }
                         if (parsed != null) {
                             val targetTime = parsed.parsedTimestamp ?: smsDate
 
@@ -2772,8 +2778,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (matchedCount > 0) {
                     _toastMessage.emit("Successfully imported $matchedCount transactions from your Inbox!")
                     addNotification("SMS Import", "Imported $matchedCount new transaction(s) from your Inbox.")
-                } else {
+                } else if (upcomingAdded == 0) {
                     _toastMessage.emit("Scan complete. No new transaction messages found.")
+                }
+                if (upcomingAdded > 0) {
+                    _toastMessage.emit("Added $upcomingAdded e-mandate bill(s) to Upcoming")
+                    addNotification("Added to Upcoming", "Added $upcomingAdded bill(s) from e-mandate SMS in your Inbox.")
                 }
                 cleanupEmptyDefaultAccounts()
             } catch (e: Exception) {

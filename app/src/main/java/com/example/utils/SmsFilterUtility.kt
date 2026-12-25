@@ -24,6 +24,23 @@ object SmsFilterUtility {
         "\\b(?:(?:over)?dues?|emis?|\\w*loans?|otps?|\\w*mandates?|(?:pre|re|up)?load(?:s|ed|ing)?|eligibility|apply|\\w*approved)(?![a-z])"
     )
 
+    // A completed charge under an e-mandate: "Rs.2,399.00 has been debited to your SBI Credit Card XX1234
+    // against recurring e-mandate registered by you… Manage E-mandate at… TnC apply". For these only, "mandate"
+    // and the "TnC apply" footer don't count as exclusion words; every other exclusion word still does.
+    private val COMPLETED_MANDATE_CHARGE_REGEX = Regex(
+        "(?<!\\bbe )(?<!\\bnot )\\b(?:debited|charged|deducted|paid|spent)\\b.{0,120}?" +
+            "\\b(?:against|towards|for|via|through|under|per)\\b.{0,40}?mandate"
+    )
+    private val FAILED_CHARGE_REGEX = Regex(
+        "\\b(?:declined|failed|unsuccessful|rejected|insufficient)\\b|\\bnot\\s+(?:be(?:en)?\\s+)?(?:debited|charged|deducted|paid)\\b"
+    )
+    private val MANDATE_WORDING_REGEX = Regex(
+        "\\w*mandates?\\b|\\b(?:t\\s?(?:&|n|and)\\s?cs?|terms(?:\\s+(?:&|and)\\s+conditions)?)\\s+apply\\b"
+    )
+
+    private fun isCompletedMandateCharge(lowerBody: String): Boolean =
+        COMPLETED_MANDATE_CHARGE_REGEX.containsMatchIn(lowerBody) && !FAILED_CHARGE_REGEX.containsMatchIn(lowerBody)
+
     // 3. Accounts or card numbers typically show last 3 or 4 digits.
     // This matches:
     // - explicit patterns like a/c, acct, ending in, card, ending, xx, etc. followed by 3-4 digits (with optional stars/x)
@@ -40,7 +57,8 @@ object SmsFilterUtility {
         val lowerBody = cleanBody.lowercase()
 
         // A. Explicit ignore/exclusion check
-        EXCLUSION_REGEX.find(lowerBody)?.let { excluded ->
+        val exclusionText = if (isCompletedMandateCharge(lowerBody)) MANDATE_WORDING_REGEX.replace(lowerBody, " ") else lowerBody
+        EXCLUSION_REGEX.find(exclusionText)?.let { excluded ->
             Log.d(TAG, "Filtering: SMS rejected. Found ignored/excluded pattern: '${excluded.value}'")
             return false
         }

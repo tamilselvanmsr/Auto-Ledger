@@ -10896,7 +10896,8 @@ fun AutoScanHubScreen(
                         color = c.expense.copy(alpha = 0.8f)
                     )
                     Text(
-                        "These are the hard-coded rules the parser uses. Messages matching ANY exclusion word are rejected. Messages missing ALL inclusion words are also rejected.",
+                        "These are the hard-coded rules the parser uses. Messages matching ANY exclusion word are rejected. Messages missing ALL inclusion words are also rejected. " +
+                            "Exception: a completed e-mandate charge is imported, and a new e-mandate goes to Upcoming.",
                         fontSize = 10.sp,
                         color = c.textSecondary
                     )

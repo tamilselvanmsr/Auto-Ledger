@@ -10,6 +10,7 @@ import android.widget.Toast
 import com.example.data.Account
 import com.example.data.FinanceDatabase
 import com.example.data.TransactionEntry
+import com.example.utils.MandateImport
 import com.example.utils.SmsParser
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isDuplicateImportedTransaction
@@ -74,6 +75,14 @@ class SmsReceiver : BroadcastReceiver() {
 
     /** Parses one incoming SMS and stores the transaction, transfer or balance snapshot it reports. */
     private suspend fun importSms(context: Context, body: String, sender: String, timestampMillis: Long) {
+        // A newly registered e-mandate is a future bill, not a transaction: it goes to Upcoming.
+        MandateImport.importIfMandate(context, FinanceDatabase.getDatabase(context).financeDao(), body, sender, timestampMillis)?.let { bill ->
+            appendPersistedNotification(context, "Added to Upcoming", "${bill.title}: \u20b9${"%.2f".format(bill.amount)}, from its e-mandate SMS.")
+            withContext(Dispatchers.Main) {
+                Toast.makeText(context, "AutoLedger: ${bill.title} added to Upcoming", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
         val parsed = SmsParser.parseOffline(body, sender, timestampMillis)
         if (parsed != null) {
             val db = FinanceDatabase.getDatabase(context.applicationContext)
