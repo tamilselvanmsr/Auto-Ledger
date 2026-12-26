@@ -114,4 +114,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git log -1 --format=%b | sed '/^Co-Authored-By:/Id' > notes.md
-          gh release create "$GITHUB_REF_NAME" apk/AutoLedger-debug.apk --verify-tag --latest --title "AutoLedger $(git log -1 --format=%s)" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" apk/AutoLedger-debug.apk --verify-tag --latest --title "$(git log -1 --format=%s)" --notes-file notes.md
