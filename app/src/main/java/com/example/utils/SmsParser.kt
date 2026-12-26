@@ -726,10 +726,27 @@ object SmsParser {
         RegexOption.IGNORE_CASE
     )
 
+    /** The name in YONO's "debited … for transfer to My HDF Ac x1234", as the user saved it there. */
+    private val TRANSFER_TO_ACCOUNT_REGEX = Regex("\\bfor\\s+transfer\\s+to\\s+([a-z][a-z0-9 .&'-]*?)\\s+(?:a/c|ac|acct|account)\\b", RegexOption.IGNORE_CASE)
+
+    private val CASH_POINT_REGEX = Regex("\\bat\\s+(.+?)\\s*(?:\\b(?:on|from|using|via|dt|dated|ref|txn|transaction|bal|balance|avl|avbl|available)\\b|[.,;]|$)", RegexOption.IGNORE_CASE)
+
+    /** "ATM - SBI Electronic City", or just "ATM Withdrawal" when the SMS doesn't say where. */
+    private fun cashWithdrawalTitle(cleanBody: String): String {
+        val place = CASH_POINT_REGEX.find(cleanBody)?.groupValues?.get(1).orEmpty().split(' ')
+            // Machine numbers such as "S1BW000123" say nothing.
+            .filter { word -> word.isNotEmpty() && word.none { it.isDigit() } && !word.equals("atm", ignoreCase = true) }
+            .joinToString(" ") { word -> if (isBankCode(word)) word.uppercase() else word.lowercase().replaceFirstChar { it.titlecase() } }
+        return if (place.length in 3..39) "ATM - $place" else "ATM Withdrawal"
+    }
+
     private fun extractPayeeTitle(cleanBodyRaw: String, lowerBodyRaw: String, rawBodyRaw: String, type: String, bankName: String): String {
         val cleanBody = stripTrailingBoilerplate(cleanBodyRaw)
         val lowerBody = cleanBody.lowercase()
         val rawBody = stripTrailingBoilerplate(rawBodyRaw)
+
+        if (type == "EXPENSE" && isCashWithdrawal(cleanBody)) return cashWithdrawalTitle(cleanBody)
+        if (type == "EXPENSE") TRANSFER_TO_ACCOUNT_REGEX.find(cleanBody)?.groupValues?.get(1)?.takeIf { it.length in 3..45 }?.let { return it }
 
         // Priority 1: UPI VPA handle (e.g. jeeva@okaxis) — 1-char handles allowed since some
         // banks truncate the domain in the SMS (e.g. "7010629253@p.")
@@ -816,6 +833,9 @@ object SmsParser {
     /** Ola as a word ("OLA CABS", "Olacabs"), not the letters inside a longer name such as "PALAMUTHIRCHOLAI". */
     private val OLA_WORD_REGEX = Regex("\\bola(?:cabs?)?\\b")
 
+    /** The part of Bengaluru, in the names of the shops there. */
+    private val ELECTRONIC_CITY_REGEX = Regex("\\belectronics?\\s*city\\b")
+
     private fun inferCategory(type: String, titleText: String, lowerBody: String, amount: Double): ExpenseCategory {
         val t = titleText.lowercase()
         if (type == "INCOME") return when {
@@ -838,6 +858,9 @@ object SmsParser {
             else                                                     -> ExpenseCategory.INCOME_OTHERS
         }
         return when {
+            // Cash isn't spent on what its ATM is named after ("Electronic City").
+            isCashWithdrawal(lowerBody) -> ExpenseCategory.OTHERS
+
             // Fruit-shop chains, checked first: "PALAMUTHIRCHOLAI" contains "ola" and used to be filed under Transport.
             FRUIT_SHOP_NAMES.any { t.contains(it) } -> ExpenseCategory.FRUITS
 
@@ -883,7 +906,8 @@ object SmsParser {
 
             t.contains("parking") || t.contains("toll") || t.contains("fastag") -> ExpenseCategory.PARKING_TOLLS
 
-            t.contains("amazon") || t.contains("flipkart") || t.contains("electro") ||
+            t.contains("amazon") || t.contains("flipkart") ||
+                (t.contains("electro") && !ELECTRONIC_CITY_REGEX.containsMatchIn(t)) ||
                 t.contains("techno") || t.contains("croma") ||
                 t.contains("reliance digital") || t.contains("vijay sales") || t.contains("poorvika") || t.contains("asspl") -> ExpenseCategory.ELECTRONICS
 
@@ -920,7 +944,7 @@ object SmsParser {
                 t.contains("whey") || t.contains("nutrition") || t.contains("gym") ||
                 t.contains("fitness") || t.contains("workout") || t.contains("decathlon") -> ExpenseCategory.GYM
 
-            t.contains("nykaa") || t.contains("salon") || t.contains("parlour") || t.contains("spa") -> ExpenseCategory.BEAUTY
+            t.contains("nykaa") || t.contains("salon") || t.contains("saloon") || t.contains("parlour") || t.contains("spa") -> ExpenseCategory.BEAUTY
 
             t.contains("donation") || t.contains("donate") || t.contains("charity") || t.contains("ngo") -> ExpenseCategory.DONATION
 

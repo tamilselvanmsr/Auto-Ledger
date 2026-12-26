@@ -8,6 +8,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -20,7 +21,9 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeRight
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.Account
 import com.example.data.CategoryResolver
+import com.example.data.FinanceDatabase
 import com.example.ui.AppStyle
 import com.example.ui.Corners
 import com.example.ui.Spacing
@@ -38,6 +41,7 @@ import com.github.takahirom.roborazzi.RobolectricDeviceQualifiers
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import java.util.Date
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -131,6 +135,23 @@ class ScreensTest {
         row.assertTextContains(record.title)
         row.assertTextContains(record.getAccountName())
         row.assertTextContains(DateFormat.getTimeFormat(app).format(Date(record.timestamp)))
+    }
+
+    @Test fun `cards that share a credit limit say with which card`() {
+        fun card(name: String, digits: String?, group: String?) =
+            Account(name = name, balance = 0.0, type = "CREDIT_CARD", lastFour = digits, creditLimit = 50000.0, sharedLimitGroupId = group)
+        open(darkAppColors())
+        val dao = FinanceDatabase.getDatabase(app).financeDao()
+        val cards = listOf(card("Sample CC ·1111", "1111", "g"), card("Another bank's long card name CC ·2222", "2222", "g"), card("Lone CC ·3333", "3333", "other"))
+        runBlocking { dao.insertAccounts(cards) }
+        rule.onNodeWithTag("nav_tab_account").performClick()
+        rule.waitUntil(20_000) { runCatching { rule.onNodeWithTag("accounts_scroll_column").performScrollToNode(hasText("Shared limit with ·2222")) }.isSuccess }
+        rule.onNodeWithText("Shared limit with ·1111").assertExists()
+        assertEquals("only linked cards", 2, rule.onAllNodesWithText("Shared limit with", substring = true).fetchSemanticsNodes().size)
+        picture("dark-6-shared-limit")
+        rule.onNodeWithText("Shared limit with ·2222").performClick()
+        rule.onNodeWithText("Shared Credit Limit").assertExists()
+        runBlocking { cards.forEach { dao.deleteAccountById(it.id) } } // the other tests use the same database
     }
 
     @Test fun `Upcoming opens`() {

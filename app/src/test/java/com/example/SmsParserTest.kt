@@ -1084,6 +1084,44 @@ class SmsParserTest {
         assertEquals("EXPENSE", result!!.type)
     }
 
+    // ─── Cash withdrawals, and SBI's YONO and card senders ────────────────────
+
+    private val withdrawal = "Withdrawn Rs.2500 From HDFC Bank Card x4321 At SBI ELECTRONIC CITY On 2025-12-31:20:40:59 Bal Rs.7650.40 " +
+        "Not You? Call 18001234567/SMS BLOCK DC 4321 to 7300000000"
+
+    @Test fun `cash from an ATM is named after it, not taken for shopping there`() {
+        val result = SmsParser.parseOffline(withdrawal, "VM-HDFCBK-S")!!
+        assertEquals("ATM - SBI Electronic City", result.title)
+        assertEquals("OTHERS", result.category.name)
+        assertEquals("4321", result.accountRef)
+        assertEquals(2500.0, result.amount, 0.001)
+        assertEquals(7650.4, result.availableBalance!!, 0.001)
+        val machine = SmsParser.parseOffline("Rs.500 withdrawn at SBI ATM S1BW000999 from A/cX4321 on 01Jan26. Avl Bal Rs.900", "VM-SBIBNK-S")!!
+        assertEquals("ATM - SBI", machine.title)
+        assertEquals("ATM Withdrawal", SmsParser.parseOffline("Rs.500 withdrawn from A/c X4321 using your ATM card on 01Jan26", "VM-SBIBNK-S")!!.title)
+    }
+
+    @Test fun `a shop in Electronic City isn't an electronics shop`() {
+        assertEquals("OTHERS", expenseAt("LAXMI HOUSE ELECTRONIC CITY")!!.category.name)
+        assertEquals("ELECTRONICS", expenseAt("SRI ELECTRONICS")!!.category.name)
+    }
+
+    @Test fun `YONO transfers and SBI Card's other sender are imported`() {
+        val transfer = SmsParser.parseOffline(
+            "Your Ac x4321 debited Rs.1,700.00 for transfer to My HDF Ac x8765 dt 01.02.26 Ref 600000000001. If not done by you, call 1800000000. YONO SBI",
+            "VA-SBYONO-S"
+        )!!
+        assertEquals(listOf("My HDF", "EXPENSE", "4321", "SBI-4321"), listOf(transfer.title, transfer.type, transfer.accountRef, transfer.sender))
+        assertEquals(1700.0, transfer.amount, 0.001)
+        val spent = SmsParser.parseOffline(
+            "Rs.250.00 spent on your SBI Credit Card ending with 4321 at CityMensSaloon on 17-11-26 via UPI (Ref No. 600000000002). " +
+                "Trxn. not done by you? Report at https://example.com/Dispute",
+            "VD-MYSBIC-S"
+        )!!
+        assertEquals(listOf("Citymenssaloon", "EXPENSE", "SBI-4321", "BEAUTY"), listOf(spent.title, spent.type, spent.sender, spent.category.name))
+        assertEquals(250.0, spent.amount, 0.001)
+    }
+
     // ─── Bank name must come from sender, NOT from body payee mentions ────────
 
     @Test fun `IDFC First transfer to HDFC — accountRef must be IDFC-based, not HDFC`() {
@@ -1094,6 +1132,7 @@ class SmsParserTest {
             "Az-IDFCFirstBK-S"
         )
         assertNotNull(result)
+        assertEquals("My HDFC", result!!.title)
         assertEquals("EXPENSE", result!!.type)
         assertEquals(30000.0, result.amount, 0.01)
         // accountRef should be the DEBIT account (x5678), not the payee account (x1234)

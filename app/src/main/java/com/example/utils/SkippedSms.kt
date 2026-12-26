@@ -22,6 +22,7 @@ object SkippedSms {
     private const val ITEMS = "items"
     private const val DISMISSED = "dismissed"
     private const val LIMIT = 100
+    private const val UNKNOWN_BANK = "Bank not recognised"
 
     private val AMOUNT_REGEX = Regex("(?:\\brs\\.?|\\binr\\b|₹)\\s*[0-9]", RegexOption.IGNORE_CASE)
     private val MONEY_MOVED_REGEX = Regex("\\b(?:debited|credited|deducted|spent|charged|withdrawn|received|paid|refunded)\\b", RegexOption.IGNORE_CASE)
@@ -38,7 +39,7 @@ object SkippedSms {
         if (!SmsParser.hasAccountReference(body)) return null
         SmsFilterUtility.exclusionWordIn(body)?.let { return "Contains \"$it\"" }
         return when {
-            inferSmsBankCode(sender, body) == "Bank" -> "Bank not recognised"
+            inferSmsBankCode(sender, body) == "Bank" -> UNKNOWN_BANK
             else -> "Reads like an offer or a reminder"
         }
     }
@@ -55,6 +56,11 @@ object SkippedSms {
         val merged = (skipped.filter { it.key !in dismissed } + read(context)).distinctBy { it.key }.sortedByDescending { it.timestamp }.take(LIMIT)
         write(context, merged)
     }
+
+    /** The listed SMS from banks that are recognised by now: they'd be imported if they arrived today. */
+    @Synchronized
+    fun readableNow(context: Context): List<SkippedSmsEntry> =
+        read(context).filter { it.reason == UNKNOWN_BANK && SmsParser.parseOffline(it.body, it.sender, it.timestamp) != null }
 
     /** Takes [entry] off the list for good, whether it was imported or ignored. */
     @Synchronized

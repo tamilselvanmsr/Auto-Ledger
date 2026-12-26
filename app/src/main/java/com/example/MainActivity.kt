@@ -892,6 +892,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             showFirstRunConsent = true
         } else {
             viewModel.startTourIfPending()
+            viewModel.catchUpOnSms()
         }
     }
     val dashboardListState = rememberLazyListState()
@@ -4890,20 +4891,23 @@ private fun AnalyticsOverviewSection(
                         Spacer(Modifier.width(13.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    item.category.displayName, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
-                                    color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                AmountText(decFormat.format(item.total), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.textSecondary)
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        item.category.displayName, Modifier.weight(1f, fill = false), fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
+                                        color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        String.format(Locale.getDefault(), "%.1f%%", item.percentage * 100),
+                                        Modifier.padding(start = 7.dp).background(color.copy(alpha = 0.18f), RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp),
+                                        fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold, color = c.text, maxLines = 1
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                AmountText(decFormat.format(item.total), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text)
                             }
-                            Spacer(Modifier.height(7.dp))
+                            Spacer(Modifier.height(8.dp))
                             FillBar(item.percentage.toFloat(), color, height = 6.dp)
                         }
-                        Text(
-                            String.format(Locale.getDefault(), "%.1f%%", item.percentage * 100), Modifier.widthIn(min = 54.dp), fontSize = 14.sp, color = color, fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.End, maxLines = 1
-                        )
                     }
                 }
             }
@@ -8036,42 +8040,19 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                             Spacer(modifier = Modifier.width(14.dp))
 
                                             Column(modifier = Modifier.weight(1f)) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Text(
-                                                        acc.name,
-                                                        fontWeight = FontWeight.Bold,
-                                                        fontSize = 15.sp,
-                                                        color = c.text,
-                                                        maxLines = 2,
-                                                        // `fill = false` so a long name wraps to a
-                                                        // second line within its own space instead
-                                                        // of pushing the "S" badge out of the row.
-                                                        modifier = Modifier.weight(1f, fill = false)
-                                                    )
-                                                    if (acc.type == "CREDIT_CARD" && acc.sharedLimitGroupId != null) {
-                                                        Spacer(modifier = Modifier.width(6.dp))
-                                                        Surface(
-                                                            shape = CircleShape,
-                                                            color = c.accent.copy(alpha = 0.15f),
-                                                            modifier = Modifier
-                                                                .size(16.dp)
-                                                                .clickable { showSharedLimitInfoFor = acc.id }
-                                                        ) {
-                                                            Box(contentAlignment = Alignment.Center) {
-                                                                Text(
-                                                                    "S",
-                                                                    fontWeight = FontWeight.Bold,
-                                                                    color = c.accent,
-                                                                    style = LocalTextStyle.current.copy(
-                                                                        fontSize = 9.sp,
-                                                                        lineHeight = 9.sp,
-                                                                        textAlign = TextAlign.Center,
-                                                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                                                        lineHeightStyle = LineHeightStyle(alignment = LineHeightStyle.Alignment.Center, trim = LineHeightStyle.Trim.Both)
-                                                                    )
-                                                                )
-                                                            }
-                                                        }
+                                                Text(acc.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text, maxLines = 2)
+                                                val sharesLimitWith = ccGroupMembers(acc).filter { acc.type == "CREDIT_CARD" && it.id != acc.id }
+                                                if (sharesLimitWith.isNotEmpty()) {
+                                                    Row(
+                                                        Modifier.clip(corner(6.dp)).clickable { showSharedLimitInfoFor = acc.id }.padding(vertical = 3.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Icon(Icons.Default.Link, contentDescription = null, tint = c.accent, modifier = Modifier.size(15.dp))
+                                                        Spacer(Modifier.width(5.dp))
+                                                        Text(
+                                                            "Shared limit with " + sharesLimitWith.joinToString { card -> card.lastFour?.takeIf { it.isNotBlank() }?.let { "·$it" } ?: card.name },
+                                                            fontSize = 12.sp, lineHeight = 15.sp, color = c.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis
+                                                        )
                                                     }
                                                 }
                                                 if (smsTrackingBlocked) {
@@ -8132,7 +8113,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
         }
     }
 
-    // Shared Credit Limit info popup — tapped via the small "S" badge next to a linked card's name.
+    // Shared Credit Limit info popup, opened by the "Shared limit with …" line under a linked card's name.
     showSharedLimitInfoFor?.let { infoAccId ->
         val infoAcc = activeAccounts.find { it.id == infoAccId }
         if (infoAcc != null) {

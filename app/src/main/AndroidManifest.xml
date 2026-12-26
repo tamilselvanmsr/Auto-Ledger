@@ -103,6 +103,11 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/widget_quick_add" />
         </receiver>
+        <!-- Up to Android 11, the Upcoming widget's list asks this for its rows. -->
+        <service
+            android:name="com.example.widget.BillsListService"
+            android:exported="false"
+            android:permission="android.permission.BIND_REMOTEVIEWS" />
     </application>
 
 </manifest>

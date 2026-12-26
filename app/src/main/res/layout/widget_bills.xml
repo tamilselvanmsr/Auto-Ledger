@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- BillsWidget replaces the sample rows, which the widget picker shows, with as many of the next bills as fit. -->
+<!-- The sample rows are only for the widget picker; BillsWidget fills the list, which scrolls. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
@@ -50,8 +50,17 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <LinearLayout
+        <ListView
             android:id="@+id/bills_list"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:divider="@null"
+            android:dividerHeight="0dp"
+            android:listSelector="@android:color/transparent"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/bills_sample"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical">

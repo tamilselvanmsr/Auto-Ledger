@@ -1,6 +1,8 @@
 package com.example
 
+import com.example.utils.SmsCardKind
 import com.example.utils.inferSmsBankCode
+import com.example.utils.inferSmsCardKind
 import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
 import org.junit.Assert.*
@@ -229,4 +231,20 @@ class SmsAccountUtilsTest {
         assertFalse(smsBankMatchesAccount("IDFC", "HDFC Bank ·1234"))
     @Test fun `generic BANK code matches anything`() =
         assertTrue(smsBankMatchesAccount("BANK", "Any Bank ·1234"))
+
+    @Test fun `a debit card is told apart from a credit card`() {
+        val cash = "Withdrawn Rs.2500 From HDFC Bank Card x4321 At A PLACE On 2025-12-31:20:40:59 Bal Rs.7650.40"
+        val kinds = listOf(
+            "$cash Not You? Call 18001234567/SMS BLOCK DC 4321 to 7300000000",
+            cash,
+            "Rs.99 spent on HDFC Bank Card x4321 at SHOP on 2025-12-31. Not You? SMS BLOCK DC 4321 to 7300000000",
+            "Rs.99 spent on HDFC Bank Card x4321 at SHOP on 2025-12-31. Not You? SMS BLOCK CC 4321 to 7300000000",
+            "Rs.2500 withdrawn using your SBI Credit Card ending 4321 at an ATM. Avl Bal Rs.7650.40",
+            "Rs.99 spent on your SBI Card ending 4321 at SHOP",
+            "Rs.99 debited from A/c x4321 to SHOP"
+        ).map { inferSmsCardKind(it, "VM-HDFCBK-S") }
+        assertEquals(
+            listOf(SmsCardKind.DEBIT, SmsCardKind.DEBIT, SmsCardKind.DEBIT, SmsCardKind.CREDIT, SmsCardKind.CREDIT, SmsCardKind.CREDIT, SmsCardKind.NONE), kinds
+        )
+    }
 }

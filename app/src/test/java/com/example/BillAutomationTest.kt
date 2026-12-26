@@ -429,6 +429,32 @@ class BillAutomationTest {
         assertEquals(setOf("EXPENSE", "INCOME"), dao.getAllTransactionsOnce().map { it.type }.toSet())
     }
 
+    // ── Transfers between own accounts ────────────────────────────────────────
+
+    @Test fun `a transfer to one's own account and its credit become one transfer`() = withDao { dao ->
+        listOf("SBI Bank ·4321" to "4321", "HDFC Bank ·8765" to "8765").forEach { (name, digits) ->
+            dao.insertAccount(Account(name = name, balance = 0.0, type = "BANK", lastFour = digits))
+        }
+        fun record(title: String, type: String, body: String, account: String, at: Long) = TransactionEntry(
+            title = title, amount = 1700.0, category = "OTHERS", type = type, timestamp = at, smsBody = body, note = "[Acc: $account]"
+        )
+        val at = time(2027, 1, 4, 10)
+        val debitBody = "Your Ac x4321 debited Rs.1,700.00 for transfer to My HDF Ac x8765 dt 04.01.27 Ref 600000000001."
+        val creditBody = "Rs.1700.00 credited to HDFC Bank A/c XX8765 on 04-01-27 (IMPS 600000000009)"
+        dao.insertTransaction(record("My HDF", "EXPENSE", debitBody, "SBI Bank ·4321", at))
+        dao.insertTransaction(record("Imps Transfer", "INCOME", creditBody, "HDFC Bank ·8765", at + 60_000))
+        val result = BillAutomation.process(app, dao, emptyList(), since, now)
+        val transfer = dao.getAllTransactionsOnce().single()
+        assertEquals("TRANSFER", transfer.type)
+        assertEquals("SBI Bank ·4321", transfer.getAccountName())
+        assertTrue(transfer.note!!.contains("[To: HDFC Bank ·8765]"))
+        assertEquals("Transfer merged", result.messages.single().first)
+        // A rescan brings neither half back.
+        listOf(Triple(debitBody, "EXPENSE", "SBI Bank ·4321"), Triple(creditBody, "INCOME", "HDFC Bank ·8765")).forEach { (body, type, account) ->
+            assertTrue(type, isDuplicateImportedTransaction(transfer, body, "Any", 1700.0, type, at + 60_000, SmsParser.getReferenceNumber(body), account))
+        }
+    }
+
     // ── Skipped SMS ───────────────────────────────────────────────────────────
 
     @Test fun `skipped SMS give a reason, leave out OTPs and stay dismissed`() = withDao { dao ->
