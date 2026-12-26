@@ -350,8 +350,8 @@ object ExcelExporter {
         sections.sortedByDescending { it.monthKey }.forEach { s ->
             val headerRowNum = summarySheet.rows.size + 1
             summarySheet.addRow(
-                CellV.Str("${s.monthKey} \u2014 Expense Breakdown", hdrPurp), CellV.Empty(hdrPurp), CellV.Empty(hdrPurp),
-                CellV.Str("${s.monthKey} \u2014 Income Breakdown", hdrTeal), CellV.Empty(hdrTeal), CellV.Empty(hdrTeal)
+                CellV.Str("${s.monthKey}: Expense Breakdown", hdrPurp), CellV.Empty(hdrPurp), CellV.Empty(hdrPurp),
+                CellV.Str("${s.monthKey}: Income Breakdown", hdrTeal), CellV.Empty(hdrTeal), CellV.Empty(hdrTeal)
             )
             summarySheet.merges.add("A$headerRowNum:C$headerRowNum")
             summarySheet.merges.add("D$headerRowNum:F$headerRowNum")

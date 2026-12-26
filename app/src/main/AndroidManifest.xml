@@ -68,6 +68,41 @@
                 <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- Home screen widgets. -->
+        <receiver
+            android:name="com.example.widget.MonthWidget"
+            android:exported="false"
+            android:label="@string/widget_month_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_month" />
+        </receiver>
+        <receiver
+            android:name="com.example.widget.BillsWidget"
+            android:exported="false"
+            android:label="@string/widget_bills_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_bills" />
+        </receiver>
+        <receiver
+            android:name="com.example.widget.QuickAddWidget"
+            android:exported="false"
+            android:label="@string/widget_quick_add_title">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_quick_add" />
+        </receiver>
     </application>
 
 </manifest>

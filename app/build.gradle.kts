@@ -13,8 +13,8 @@ android {
     applicationId = "com.personalfinance.tamil"
     minSdk = 24
     targetSdk = 36
-    versionCode = 161
-    versionName = "2.61"
+    versionCode = 162
+    versionName = "2.62"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The bar two thirds full, for the widget picker; Widgets draws the real one. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="240dp"
+    android:height="8dp"
+    android:viewportWidth="240"
+    android:viewportHeight="8">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M4,0h148a4,4 0,0 1,0 8h-148a4,4 0,0 1,0 -8z" />
+</vector>

@@ -1,3 +1,36 @@
 <resources>
     <string name="app_name">AutoLedger</string>
+
+    <!-- Home screen widgets -->
+    <string name="widget_month_title">This month</string>
+    <string name="widget_month_about">What you spent this month, your budget left and your balance</string>
+    <string name="widget_bills_title">Upcoming bills</string>
+    <string name="widget_bills_about">Your next bills and expected income</string>
+    <string name="widget_quick_add_title">Quick add</string>
+    <string name="widget_quick_add_about">Add an expense or income with one tap</string>
+    <string name="widget_add">Add a record</string>
+    <string name="widget_budget_left">Budget left</string>
+    <string name="widget_over_budget">Over budget</string>
+    <string name="widget_received">Received</string>
+    <string name="widget_balance">Balance</string>
+    <string name="widget_upcoming">UPCOMING</string>
+    <string name="widget_no_bills">Nothing coming up</string>
+    <string name="widget_expense">Expense</string>
+    <string name="widget_income">Income</string>
+    <!-- Only in the widget picker -->
+    <string name="widget_sample_month" translatable="false">DECEMBER · SPENT</string>
+    <string name="widget_sample_spent" translatable="false">₹19,480</string>
+    <string name="widget_sample_left" translatable="false">₹10,520</string>
+    <string name="widget_sample_received" translatable="false">₹52,000</string>
+    <string name="widget_sample_balance" translatable="false">₹84,310</string>
+    <string name="widget_sample_count" translatable="false">2 due this week</string>
+    <string name="widget_sample_bill" translatable="false">Electricity</string>
+    <string name="widget_sample_due" translatable="false">Tomorrow</string>
+    <string name="widget_sample_bill_amount" translatable="false">₹1,240</string>
+    <string name="widget_sample_bill_2" translatable="false">Credit card</string>
+    <string name="widget_sample_due_2" translatable="false">In 4 days</string>
+    <string name="widget_sample_amount_2" translatable="false">₹6,480</string>
+    <string name="widget_sample_bill_3" translatable="false">House rent</string>
+    <string name="widget_sample_due_3" translatable="false">Next month</string>
+    <string name="widget_sample_amount_3" translatable="false">₹12,000</string>
 </resources>

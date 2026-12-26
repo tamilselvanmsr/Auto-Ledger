@@ -1,5 +1,7 @@
 package com.example.ui
 
+import android.graphics.BlurMaskFilter
+import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
@@ -24,6 +26,8 @@ import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -36,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -52,14 +57,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -75,10 +83,6 @@ import com.example.ui.theme.LocalAppColors
 
 // Shared animations and the small controls built on them, so every screen moves the same way.
 // All of them are short, and jump straight to the end when the phone's animations are turned off.
-
-/** The app's card corners: big boxes, and the smaller boxes and rows inside a page. */
-val CardShape = RoundedCornerShape(20.dp)
-val TileShape = RoundedCornerShape(14.dp)
 
 private const val COUNT_UP_MS = 650
 private const val DRAW_IN_MS = 700
@@ -164,10 +168,10 @@ fun Modifier.riseIn(): Modifier {
  * Draws a list row as its slice of one rounded card, so the rows of a day look like a single card
  * although each is a list item of its own (which lets it move and fade by itself).
  */
-fun Modifier.cardSlice(first: Boolean, last: Boolean, fill: Color, outline: Color, divider: Color, radius: Dp = 20.dp): Modifier {
+fun Modifier.cardSlice(first: Boolean, last: Boolean, fill: Color, outline: Color, divider: Color, radius: Dp = AppStyle.radius(20.dp), elevation: Dp = 0.dp): Modifier {
     val top = if (first) radius else 0.dp
     val bottom = if (last) radius else 0.dp
-    return clip(RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)).drawBehind {
+    return sliceShadow(first, last, radius, elevation).clip(RoundedCornerShape(topStart = top, topEnd = top, bottomStart = bottom, bottomEnd = bottom)).drawBehind {
         val line = 1.dp.toPx()
         val corner = CornerRadius(radius.toPx())
         // A slice that isn't an end runs past its edge, which clips the corners and the line there away.
@@ -183,11 +187,53 @@ fun Modifier.cardSlice(first: Boolean, last: Boolean, fill: Color, outline: Colo
     }
 }
 
-/** The soft [tint] gradient behind a page's headline card. Flat style has no box, unless [boxInFlat]. */
-fun Modifier.heroCard(c: AppColors, tint: Color, boxInFlat: Boolean = false): Modifier = if (c.isBorderless && !boxInFlat) this else clip(CardShape)
-    .background(c.cardBg)
-    .background(Brush.linearGradient(listOf(tint.copy(alpha = if (c.isDark) 0.24f else 0.18f), tint.copy(alpha = 0.03f))))
-    .border(BorderStroke(1.dp, tint.copy(alpha = 0.35f)), CardShape)
+/**
+ * The shadow of a card that is drawn in slices. Each slice draws only its own part (a normal shadow would
+ * also fall on the slice above it). Android blurs shapes from version 9; older phones show no shadow here.
+ */
+private fun Modifier.sliceShadow(first: Boolean, last: Boolean, radius: Dp, elevation: Dp): Modifier =
+    if (elevation == 0.dp || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) this else drawBehind {
+        val blur = elevation.toPx() * 1.5f
+        val drop = elevation.toPx() * 0.5f
+        val corner = radius.toPx()
+        val reach = blur * 2 + drop
+        val paint = Paint().apply {
+            color = Color.Black.copy(alpha = 0.22f)
+            asFrameworkPaint().maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)
+        }
+        val top = if (first) drop else -corner * 2 - reach
+        val bottom = if (last) size.height + drop else size.height + corner * 2 + reach
+        clipRect(left = -reach, top = if (first) -reach else 0f, right = size.width + reach, bottom = if (last) size.height + reach else size.height) {
+            drawIntoCanvas { it.drawRoundRect(0f, top, size.width, bottom, corner, corner, paint) }
+        }
+    }
+
+/**
+ * A page's headline card: an edge that runs from [tint] into the plain outline, on black in dark themes
+ * and on a hint of [tint] in light ones. Flat style has no box, unless [boxInFlat].
+ */
+fun Modifier.heroCard(c: AppColors, tint: Color, boxInFlat: Boolean = false): Modifier {
+    if (c.isBorderless && !boxInFlat) return this
+    val fill = if (c.isDark) Modifier else Modifier.background(Brush.linearGradient(listOf(tint.copy(alpha = 0.10f), tint.copy(alpha = 0.02f))))
+    return shadow(c.cardElevation, CardShape).clip(CardShape).background(c.cardBg).then(fill)
+        .border(BorderStroke(1.dp, Brush.linearGradient(listOf(tint.copy(alpha = 0.85f), tint.copy(alpha = 0.25f), c.border))), CardShape)
+}
+
+/** A group of rows (a day's transactions) as one plain card; flat style has no card. Put a [RowDivider] between the rows. */
+@Composable
+fun RowCard(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val c = LocalAppColors.current
+    if (c.isBorderless) Column(modifier.fillMaxWidth(), content = content) else Surface(
+        color = c.cardBg, shape = TileShape, border = BorderStroke(1.dp, c.border), shadowElevation = c.cardElevation, modifier = modifier.fillMaxWidth()
+    ) { Column(content = content) }
+}
+
+@Composable
+fun RowDivider() {
+    val c = LocalAppColors.current
+    if (c.isBorderless) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
+    else HorizontalDivider(color = c.divider, modifier = Modifier.padding(horizontal = 12.dp))
+}
 
 /** A rounded bar filled up to [fraction], which grows into place. */
 @Composable
@@ -216,7 +262,7 @@ fun PeriodStepper(
     content: @Composable () -> Unit = {}
 ) {
     val c = LocalAppColors.current
-    Surface(color = c.cardBg, shape = CircleShape, border = BorderStroke(1.dp, c.subtleBorder), modifier = modifier) {
+    Surface(color = c.cardBg, shape = ControlShape, border = BorderStroke(1.dp, c.subtleBorder), shadowElevation = c.cardElevation, modifier = modifier) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onPrevious, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.Default.ChevronLeft, contentDescription = "Previous $unit", tint = c.accent, modifier = Modifier.size(20.dp))
@@ -252,8 +298,8 @@ fun PillToggle(
     selected: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    fontSize: TextUnit = 12.sp,
-    height: Dp = 38.dp,
+    fontSize: TextUnit = 13.sp,
+    height: Dp = 44.dp,
     tags: List<String> = emptyList(),
     highlight: Color = LocalAppColors.current.accent,
     highlightText: Color = LocalAppColors.current.bg
@@ -264,13 +310,14 @@ fun PillToggle(
     Row(
         modifier
             .height(height)
-            .clip(CircleShape)
+            .clip(ControlShape)
             .background(c.panelBg)
-            .border(1.dp, c.border, CircleShape)
+            .border(1.dp, c.border, ControlShape)
             .padding(3.dp)
             .drawBehind {
                 val slot = size.width / options.size
-                drawRoundRect(fill, Offset(slot * place, 0f), Size(slot, size.height), CornerRadius(size.height / 2))
+                val round = if (AppStyle.corners == Corners.SHARP) AppStyle.radius(12.dp).toPx() else size.height / 2
+                drawRoundRect(fill, Offset(slot * place, 0f), Size(slot, size.height), CornerRadius(round))
             }
     ) {
         options.forEachIndexed { index, option ->
@@ -279,7 +326,7 @@ fun PillToggle(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .clip(CircleShape)
+                    .clip(ControlShape)
                     .selectable(selected = index == selected, role = Role.Tab) { onSelect(index) }
                     .then(tags.getOrNull(index)?.let { Modifier.testTag(it) } ?: Modifier),
                 contentAlignment = Alignment.Center

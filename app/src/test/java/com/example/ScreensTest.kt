@@ -2,33 +2,52 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.os.Looper
 import android.text.format.DateFormat
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeRight
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.CategoryResolver
+import com.example.ui.AppStyle
+import com.example.ui.Corners
+import com.example.ui.Spacing
 import com.example.ui.theme.AppColors
+import com.example.ui.theme.CardLift
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.theme.appColorsFor
 import com.example.ui.theme.darkAppColors
 import com.example.ui.theme.goldAppColors
 import com.example.ui.theme.lightAppColors
 import com.example.viewmodel.FinanceViewModel
 import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
 import com.github.takahirom.roborazzi.RobolectricDeviceQualifiers
+import com.github.takahirom.roborazzi.captureRoboImage
 import com.github.takahirom.roborazzi.captureScreenRoboImage
 import java.util.Date
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -53,6 +72,12 @@ class ScreensTest {
     private fun picture(name: String) {
         rule.waitForIdle()
         captureScreenRoboImage("build/outputs/roborazzi/$name.png")
+    }
+
+    /** Only the page tagged [page]: with two pages open, a picture of the whole screen shows the lower one on top. */
+    private fun picture(name: String, page: String) {
+        rule.waitForIdle()
+        rule.onNodeWithTag(page).captureRoboImage("build/outputs/roborazzi/$name.png")
     }
 
     private fun open(colors: AppColors): FinanceViewModel {
@@ -114,6 +139,28 @@ class ScreensTest {
         picture("dark-6-upcoming")
     }
 
+    @Test fun `a bill added by hand is marked new`() {
+        val viewModel = open(darkAppColors())
+        val due = System.currentTimeMillis() + 3 * 24 * 60 * 60 * 1000L
+        viewModel.saveUpcomingItem(null, "Water bill", 640.0, "BILLS", "EXPENSE", "MONTHLY", due, null)
+        // Saving goes to the database and comes back on the main thread, which only runs here when told to.
+        rule.waitUntil(20_000) { shadowOf(Looper.getMainLooper()).idle(); viewModel.newUpcomingRows.value.isNotEmpty() }
+        rule.onNodeWithContentDescription("Upcoming").performClick()
+        rule.waitUntil(20_000) { rule.onAllNodesWithText("Water bill").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("NEW").assertExists()
+        picture("dark-6-upcoming-new")
+    }
+
+    @Test fun `a category's records open on Analysis`() {
+        val viewModel = open(darkAppColors())
+        rule.onNodeWithTag("nav_tab_analytics").performClick()
+        val biggest = viewModel.allTransactions.value.filter { it.type == "EXPENSE" }.groupBy { it.category }.maxBy { (_, txs) -> txs.sumOf { it.amount } }.key
+        val name = CategoryResolver.resolve(biggest, emptyList()).displayName
+        rule.onAllNodesWithText(name)[0].performScrollTo().performClick()
+        rule.onNodeWithText("Category Details").assertExists()
+        picture("dark-7-category")
+    }
+
     @Test fun `every chart on Analysis opens`() {
         val viewModel = open(darkAppColors())
         rule.onNodeWithTag("nav_tab_analytics").performClick()
@@ -121,6 +168,88 @@ class ScreensTest {
             viewModel.setSelectedAnalyticsModeIdx(mode)
             picture("dark-7-chart$mode")
         }
+    }
+
+    @Test fun `Settings and its pages open`() {
+        open(darkAppColors())
+        rule.onNodeWithTag("app_overflow_button").performClick()
+        picture("dark-8-settings")
+        listOf("settings_appearance" to "appearance_page", "settings_backup" to "backup_page", "settings_export" to "export_page").forEach { (row, page) ->
+            rule.onNodeWithTag(row).performScrollTo().performClick()
+            rule.onNodeWithTag(page).assertExists()
+            picture("dark-8-$page", page)
+            if (page == "backup_page") {
+                rule.onNodeWithTag("restore_tab").performClick()
+                picture("dark-8-restore_page", page)
+            }
+            // The page on top is the one that was opened last.
+            rule.onAllNodesWithTag("page_back")[1].performClick()
+            rule.onNodeWithTag(page).assertDoesNotExist()
+        }
+    }
+
+    @Test fun `Settings opens in the light theme and in flat style`() {
+        open(lightAppColors())
+        rule.onNodeWithTag("app_overflow_button").performClick()
+        picture("light-8-settings")
+        rule.onNodeWithTag("settings_appearance").performClick()
+        picture("light-8-appearance", "appearance_page")
+    }
+
+    @Test fun `corners, density and shadows are kept`() {
+        val viewModel = open(darkAppColors())
+        rule.onNodeWithTag("app_overflow_button").performClick()
+        rule.onNodeWithTag("settings_appearance").performClick()
+        listOf("corners_sharp", "density_compact", "shadows_soft", "theme_ocean").forEach { rule.onNodeWithTag(it).performScrollTo().performClick() }
+        rule.waitForIdle()
+        assertEquals("ocean", viewModel.themeMode.value)
+        AppStyle.corners = Corners.ROUNDED
+        AppStyle.spacing = Spacing.COMFORTABLE
+        AppStyle.shadows = CardLift.FLAT
+        FinanceViewModel(app)
+        assertEquals(listOf(Corners.SHARP, Spacing.COMPACT, CardLift.SOFT), listOf(AppStyle.corners, AppStyle.spacing, AppStyle.shadows))
+    }
+
+    @Test fun `every tab opens with pill corners, spacious and elevated`() {
+        val viewModel = open(appColorsFor("dark", systemDark = true, lift = CardLift.ELEVATED))
+        viewModel.setCorners(Corners.PILL)
+        viewModel.setSpacing(Spacing.SPACIOUS)
+        viewModel.setShadows(CardLift.ELEVATED)
+        openTabs("style1")
+    }
+
+    @Test fun `every tab opens with sharp corners, compact and soft`() {
+        val viewModel = open(appColorsFor("light", systemDark = false, lift = CardLift.SOFT))
+        viewModel.setCorners(Corners.SHARP)
+        viewModel.setSpacing(Spacing.COMPACT)
+        viewModel.setShadows(CardLift.SOFT)
+        openTabs("style2")
+    }
+
+    @Test fun `the rule pages open from SMS Scan`() {
+        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().putBoolean("paid_features_enabled", true).commit()
+        val viewModel = open(darkAppColors())
+        viewModel.addMerchantCategoryRule("*metro*", "TRANSPORT", "EXPENSE")
+        rule.onNodeWithTag("nav_tab_auto_scan").performClick()
+        picture("dark-9-scan")
+        listOf("merchant_rules_row" to "merchants", "what_gets_read_row" to "reading", "paste_sms_row" to "paste").forEach { (row, name) ->
+            rule.onNodeWithTag("auto_scan_hub_screen").performScrollToNode(hasTestTag(row))
+            rule.onNodeWithTag(row).performScrollTo().performClick()
+            picture("dark-9-$name")
+            rule.onNodeWithTag("page_back").performClick()
+        }
+        rule.onNodeWithTag("auto_scan_hub_screen").performScrollToNode(hasTestTag("include_wallet_sms"))
+        assertTrue(viewModel.scanWalletSms.value)
+        rule.onNodeWithTag("include_wallet_sms").performClick()
+        assertFalse(viewModel.scanWalletSms.value)
+    }
+
+    @Test fun `the quick add widget opens the add window for income`() {
+        val viewModel = open(darkAppColors())
+        viewModel.setPendingDeepLink("add_income", null)
+        rule.waitForIdle()
+        picture("dark-9-add-income")
+        assertNull(viewModel.pendingDeepLink.value)
     }
 
     @Test fun `the add transaction window opens`() {

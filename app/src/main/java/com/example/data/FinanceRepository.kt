@@ -128,6 +128,8 @@ class FinanceRepository(private val financeDao: FinanceDao) {
         return financeDao.getAllRecurringTransactionsSync()
     }
 
+    suspend fun insertRecurringTransactionReturningId(rec: RecurringTransaction): Long = financeDao.insertRecurringTransactionReturningId(rec)
+
     suspend fun insertRecurringTransaction(rec: RecurringTransaction) {
         financeDao.insertRecurringTransaction(rec)
     }

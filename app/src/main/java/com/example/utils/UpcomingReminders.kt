@@ -369,6 +369,7 @@ class UpcomingReminderReceiver : BroadcastReceiver() {
                 } else {
                     UpcomingReminderScheduler.ensureScheduled(appContext)
                 }
+                com.example.widget.Widgets.update(appContext)
             } catch (e: Exception) {
                 Log.w("UpcomingReminders", "Upcoming reminder broadcast failed: ${e.message}", e)
             } finally {

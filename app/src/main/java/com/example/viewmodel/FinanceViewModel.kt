@@ -44,6 +44,11 @@ import com.example.utils.UpcomingDoneEntry
 import com.example.utils.UpcomingReminderScheduler
 import com.example.utils.UpcomingReminders
 import com.example.utils.UpcomingSchedule
+import com.example.ui.AppStyle
+import com.example.ui.Corners
+import com.example.ui.Spacing
+import com.example.ui.theme.CardLift
+import com.example.widget.Widgets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
@@ -251,6 +256,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // Configurable options backed by persistent SharedPreferences
     private val prefs = application.getSharedPreferences("finance_settings", android.content.Context.MODE_PRIVATE)
 
+    // Before the first screen is drawn, so it doesn't change shape right after opening.
+    init {
+        AppStyle.load(prefs)
+    }
+
     private val _carryOverPreviousAmount = MutableStateFlow(prefs.getBoolean("carry_over_previous_amount", true))
     val carryOverPreviousAmount: StateFlow<Boolean> = _carryOverPreviousAmount.asStateFlow()
 
@@ -330,6 +340,14 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         prefs.edit().putBoolean("app_lock_enabled", v).apply()
     }
 
+    // While App Lock is on, the home screen widgets hide their amounts unless this is turned off.
+    private val _widgetHideAmounts = MutableStateFlow(prefs.getBoolean(Widgets.HIDE_AMOUNTS_PREF, true))
+    val widgetHideAmounts: StateFlow<Boolean> = _widgetHideAmounts.asStateFlow()
+    fun setWidgetHideAmounts(v: Boolean) {
+        _widgetHideAmounts.value = v
+        prefs.edit().putBoolean(Widgets.HIDE_AMOUNTS_PREF, v).apply()
+    }
+
     // ── Running balance overlay on transaction records ─────────────────────────
     private val _showRunningBalance = MutableStateFlow(prefs.getBoolean("show_running_balance", false))
     val showRunningBalance: StateFlow<Boolean> = _showRunningBalance.asStateFlow()
@@ -349,6 +367,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         object Backup : PendingDeepLink()
         data class Budget(val categoryKey: String?) : PendingDeepLink()
         object Upcoming : PendingDeepLink()
+        object Records : PendingDeepLink()
+        /** The add window, set to EXPENSE or INCOME. */
+        data class Add(val type: String) : PendingDeepLink()
     }
     private val _pendingDeepLink = MutableStateFlow<PendingDeepLink?>(null)
     val pendingDeepLink: StateFlow<PendingDeepLink?> = _pendingDeepLink.asStateFlow()
@@ -359,6 +380,9 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             "backup" -> PendingDeepLink.Backup
             "budget" -> PendingDeepLink.Budget(categoryKey)
             "upcoming" -> PendingDeepLink.Upcoming
+            "records" -> PendingDeepLink.Records
+            "add_expense" -> PendingDeepLink.Add("EXPENSE")
+            "add_income" -> PendingDeepLink.Add("INCOME")
             else -> null
         }
     }
@@ -461,9 +485,23 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // SMS Scan range (months back) — persisted across app restarts
     private val _smsScanMonthsBack = MutableStateFlow(prefs.getInt("sms_scan_months_back", 1))
     val smsScanMonthsBack: StateFlow<Int> = _smsScanMonthsBack.asStateFlow()
+    /** Start of the day [monthsBack] months ago, the oldest SMS a scan reads; 0 months means every SMS. */
+    private fun scanCutoff(monthsBack: Int): Long = if (monthsBack <= 0) 0L else Calendar.getInstance().apply {
+        timeInMillis = UpcomingSchedule.startOfDay(timeInMillis)
+        add(Calendar.MONTH, -monthsBack)
+    }.timeInMillis
+
     fun setSmsScanMonthsBack(months: Int) {
         _smsScanMonthsBack.value = months
         prefs.edit().putInt("sms_scan_months_back", months).apply()
+    }
+
+    // Whether Scan Inbox also imports the messages of wallets (Amazon Pay, Paytm…).
+    private val _scanWalletSms = MutableStateFlow(prefs.getBoolean("scan_wallet_sms", true))
+    val scanWalletSms: StateFlow<Boolean> = _scanWalletSms.asStateFlow()
+    fun setScanWalletSms(v: Boolean) {
+        _scanWalletSms.value = v
+        prefs.edit().putBoolean("scan_wallet_sms", v).apply()
     }
 
     // How SMS Scan's active Merchant → Category rules are listed: CATEGORY (grouped), MERCHANT (A–Z) or NEWEST.
@@ -615,19 +653,25 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         _themeMode.value = mode
         prefs.edit().putString("theme_mode", mode).apply()
     }
-    // Legacy isDarkTheme kept for backward compat
-    private val _isDarkTheme = MutableStateFlow(prefs.getBoolean("is_dark_theme", false))
-    val isDarkTheme: StateFlow<Boolean> = _isDarkTheme.asStateFlow()
-    fun setDarkTheme(dark: Boolean) {
-        _isDarkTheme.value = dark
-        prefs.edit().putBoolean("is_dark_theme", dark).apply()
-    }
     // Flat/borderless style toggle
     private val _isFlatStyle = MutableStateFlow(prefs.getBoolean("flat_style", false))
     val isFlatStyle: StateFlow<Boolean> = _isFlatStyle.asStateFlow()
     fun setFlatStyle(v: Boolean) {
         _isFlatStyle.value = v
         prefs.edit().putBoolean("flat_style", v).apply()
+    }
+    // The other Appearance choices, kept in AppStyle.
+    fun setCorners(v: Corners) {
+        AppStyle.corners = v
+        prefs.edit().putString("style_corners", v.name).apply()
+    }
+    fun setSpacing(v: Spacing) {
+        AppStyle.spacing = v
+        prefs.edit().putString("style_spacing", v.name).apply()
+    }
+    fun setShadows(v: CardLift) {
+        AppStyle.shadows = v
+        prefs.edit().putString("style_shadows", v.name).apply()
     }
 
     // ── Hidden wallets (display only) ─────────────────────────────────────────
@@ -987,7 +1031,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             prefs.edit().remove(activeKey).remove(lastSpentKey).apply()
             addNotification(
                 "Budget Reduced: $displayCategoryName",
-                "$displayCategoryName is back under ${(BUDGET_ALERT_FLOOR * 100).toInt()}% of budget — spent ₹${"%.2f".format(Locale.getDefault(), spent)} of ₹${"%.2f".format(Locale.getDefault(), budget.amountLimit)}."
+                "$displayCategoryName is back under ${(BUDGET_ALERT_FLOOR * 100).toInt()}% of budget: spent ₹${"%.2f".format(Locale.getDefault(), spent)} of ₹${"%.2f".format(Locale.getDefault(), budget.amountLimit)}."
             )
         }
     }
@@ -1225,7 +1269,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     if (previousAccount.type != account.type)
                         add("${account.name} Type: ${previousAccount.type} → ${account.type}")
                     if (previousAccount.lastFour != account.lastFour)
-                        add("${account.name} Last 4 digits: ${previousAccount.lastFour ?: "—"} → ${account.lastFour ?: "—"}")
+                        add("${account.name} Last 4 digits: ${previousAccount.lastFour ?: "none"} → ${account.lastFour ?: "none"}")
                     if (Math.abs(previousAccount.creditLimit - account.creditLimit) > 0.01)
                         add("${account.name} Credit Limit: ₹${String.format("%.2f", previousAccount.creditLimit)} → ₹${String.format("%.2f", account.creditLimit)}")
                     if (previousAccount.iconName != account.iconName)
@@ -1333,7 +1377,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             if (isSmsTrackingBlocked(match, blockedSmsAccountIds.value) ||
                 matchesSmsBlocklistPattern(match.name) ||
                 matchesSmsBlocklistPattern(senderHeader ?: "")) {
-                Log.d(TAG, "ensureAccountExists: import blocked for existing account — ${match.name}")
+                Log.d(TAG, "ensureAccountExists: import blocked for existing account: ${match.name}")
                 return null   // not cached: a cached name would let this account's next SMS through
             }
             createdAccountsCache[last4Ref] = match.name
@@ -1379,7 +1423,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
          // Guard: do NOT create account if name or sender is in the SMS Import Blocklist
          if (matchesSmsBlocklistPattern(validatedNameLabel) || matchesSmsBlocklistPattern(senderHeader ?: "")) {
-             Log.d(TAG, "ensureAccountExists: blocked account creation by blocklist — $validatedNameLabel")
+             Log.d(TAG, "ensureAccountExists: blocked account creation by blocklist: $validatedNameLabel")
              return null
          }
          val newAcObj = Account(name = validatedNameLabel, balance = startBal, type = acType, lastFour = actualLast4)
@@ -1505,7 +1549,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 autoLog = false,
                 note = note?.trim()?.ifBlank { null }
             )
-            if (existing == null) repository.insertRecurringTransaction(item) else repository.updateRecurringTransaction(item)
+            if (existing == null) {
+                val id = repository.insertRecurringTransactionReturningId(item)
+                BillAutomation.markNew(getApplication(), BillAutomation.itemRowKey(id.toInt()))
+            } else {
+                repository.updateRecurringTransaction(item)
+            }
             // An edit can move the due date, so drop any reminder already showing for it.
             if (existing != null) UpcomingReminders.cancel(getApplication(), existing.id)
             _toastMessage.emit(if (existing == null) "Added to Upcoming: ${item.title}" else "Updated: ${item.title}")
@@ -2169,7 +2218,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (acc != null && prevTags != null) {
                     repository.updateAccountCreditLimit(acc.id, prevTags.first)
                     repository.updateAccountAvailableLimit(acc.id, prevTags.second)
-                    _toastMessage.emit("Deleted — CC limits reverted to the previous statement for ${acc.name}")
+                    _toastMessage.emit("Deleted. CC limits reverted to the previous statement for ${acc.name}")
                     addNotification("CC Limits Reverted", "${acc.name}: Credit Limit → ₹${String.format("%.2f", prevTags.first)}, Available → ₹${String.format("%.2f", prevTags.second)} (after deleting a newer statement)")
                     return@launch
                 }
@@ -2373,7 +2422,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3) {
+    fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3, includeWallets: Boolean = true) {
         if (!proAllowsSmsScan()) return
         viewModelScope.launch(Dispatchers.IO) {
             _isSmsParsing.value = true
@@ -2389,15 +2438,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     "date DESC"
                 )
 
-                val cal = java.util.Calendar.getInstance().apply {
-                    set(java.util.Calendar.DAY_OF_MONTH, 1)
-                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                    set(java.util.Calendar.MINUTE, 0)
-                    set(java.util.Calendar.SECOND, 0)
-                    set(java.util.Calendar.MILLISECOND, 0)
-                    add(java.util.Calendar.MONTH, -(monthsBack - 1))
-                }
-                val cutoffTime = cal.timeInMillis
+                val cutoffTime = scanCutoff(monthsBack)
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
                 // From the database, not the screens' flow, which may be empty (just opened) or still hold the samples cleared above.
@@ -2443,7 +2484,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                                 continue
                             }
 
-                            // Wallet / PF entries are handled exclusively by scanWalletsPfInbox
+                            // Wallet / PF entries are left to importWalletSms
                             if (isWalletOrPfResult(parsed)) continue
 
                             // Guard: skip account creation + transaction if sender is blocklisted
@@ -2693,6 +2734,11 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
 
                 val upcoming = BillAutomation.process(getApplication(), db.financeDao(), billSms, since = cutoffTime, manualScan = true)
+                if (includeWallets) {
+                    val walletRecords = importWalletSms(context, cutoffTime)
+                    newImportedFingerprints += walletRecords
+                    matchedCount += walletRecords.size
+                }
 
                 if (newImportedFingerprints.isNotEmpty()) {
                     _recentlyImportedFingerprints.value = newImportedFingerprints
@@ -2719,119 +2765,85 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     private val _isSmsParsing = MutableStateFlow(false)
     val isSmsParsing: StateFlow<Boolean> = _isSmsParsing.asStateFlow()
 
-    private val _isWalletPfScanning = MutableStateFlow(false)
-    val isWalletPfScanning: StateFlow<Boolean> = _isWalletPfScanning.asStateFlow()
+    /**
+     * The wallet part of an inbox scan (Amazon Pay, NeuCoins…, and EPFO passbook SMS), from [cutoffTime] on.
+     * Returns the fingerprints of the records it added.
+     */
+    private suspend fun importWalletSms(context: android.content.Context, cutoffTime: Long): Set<String> {
+        val contentResolver = context.contentResolver
+        val cursor = contentResolver.query(
+            android.net.Uri.parse("content://sms/inbox"),
+            arrayOf("address", "body", "date"),
+            null, null, "date DESC"
+        )
+        val newImportedFingerprints = mutableSetOf<String>()
+        val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
+        val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
+        createdAccountsCache.clear()
 
-    /** Scans inbox for Wallet (Apay, NeuCoins) and EPFO PF Contribution SMS only. */
-    fun scanWalletsPfInbox(context: android.content.Context, monthsBack: Int = 3) {
-        if (_isWalletPfScanning.value) return  // prevent concurrent scans / race conditions
-        if (!proAllowsSmsScan()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            _isWalletPfScanning.value = true
-            try {
-                DemoData.clearIfActive(getApplication(), db.financeDao())   // first import replaces the samples
-                val contentResolver = context.contentResolver
-                val cursor = contentResolver.query(
-                    android.net.Uri.parse("content://sms/inbox"),
-                    arrayOf("address", "body", "date"),
-                    null, null, "date DESC"
+        if (cursor != null) {
+            val bodyIndex = cursor.getColumnIndex("body")
+            val addressIndex = cursor.getColumnIndex("address")
+            val dateIndex = cursor.getColumnIndex("date")
+            while (cursor.moveToNext()) {
+                val smsDate = if (dateIndex != -1) cursor.getLong(dateIndex) else System.currentTimeMillis()
+                if (smsDate < cutoffTime) break
+                val body = cursor.getString(bodyIndex) ?: ""
+                val sender = cursor.getString(addressIndex) ?: "Unknown"
+
+                val parsed = SmsParser.parseOffline(body, sender, smsDate) ?: continue
+                if (!isWalletOrPfResult(parsed)) continue   // only wallet/PF
+                if (matchesSmsBlocklistPattern(sender)) continue
+
+                val targetTime = parsed.parsedTimestamp ?: smsDate
+                val walletName = ensureAccountExists(parsed.accountRef, sender, body) ?: continue
+                val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
+                val duplicate = duplicateIndex.isDuplicate(
+                    body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName
                 )
-                val cal = java.util.Calendar.getInstance().apply {
-                    set(java.util.Calendar.DAY_OF_MONTH, 1)
-                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                    set(java.util.Calendar.MINUTE, 0)
-                    set(java.util.Calendar.SECOND, 0)
-                    set(java.util.Calendar.MILLISECOND, 0)
-                    add(java.util.Calendar.MONTH, -(monthsBack - 1))
+                // Skip PF Contribution INCOME when Bal Sync is ON — balance tracked by the Balance Sync snapshot
+                val skipPfIncome = false // parsed.title == "PF Contribution" && enableBalanceSync.value
+                if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName)) {
+                    val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
+                    val txType = parsed.type
+                    val tx = TransactionEntry(
+                        title = parsed.title,
+                        amount = parsed.amount,
+                        category = finalCategory,
+                        type = txType,
+                        smsSender = sender,
+                        smsBody = body,
+                        timestamp = targetTime,
+                        note = "[Acc: $walletName]"
+                    )
+                    pendingDatabaseInserts.add(tx)
+                    duplicateIndex.add(tx)
+                    adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
+                    newImportedFingerprints.add("${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}")
                 }
-                val cutoffTime = cal.timeInMillis
-                var matchedCount = 0
-                val newImportedFingerprints = mutableSetOf<String>()
-                val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
-                val pendingDatabaseInserts = mutableListOf<TransactionEntry>()
-                createdAccountsCache.clear()
-
-                if (cursor != null) {
-                    val bodyIndex = cursor.getColumnIndex("body")
-                    val addressIndex = cursor.getColumnIndex("address")
-                    val dateIndex = cursor.getColumnIndex("date")
-                    while (cursor.moveToNext()) {
-                        val smsDate = if (dateIndex != -1) cursor.getLong(dateIndex) else System.currentTimeMillis()
-                        if (smsDate < cutoffTime) break
-                        val body = cursor.getString(bodyIndex) ?: ""
-                        val sender = cursor.getString(addressIndex) ?: "Unknown"
-
-                        val parsed = SmsParser.parseOffline(body, sender, smsDate) ?: continue
-                        if (!isWalletOrPfResult(parsed)) continue   // only wallet/PF
-                        if (matchesSmsBlocklistPattern(sender)) continue
-
-                        val targetTime = parsed.parsedTimestamp ?: smsDate
-                        val walletName = ensureAccountExists(parsed.accountRef, sender, body) ?: continue
-                        val incomingRef = com.example.utils.SmsParser.getReferenceNumber(body)
-                        val duplicate = duplicateIndex.isDuplicate(
-                            body, parsed.title, parsed.amount, parsed.type, targetTime, incomingRef, walletName
-                        )
-                        // Skip PF Contribution INCOME when Bal Sync is ON — balance tracked by the Balance Sync snapshot
-                        val skipPfIncome = false // parsed.title == "PF Contribution" && enableBalanceSync.value
-                        if (!duplicate && !skipPfIncome && !matchesSmsBlocklistPattern(walletName)) {
-                            val finalCategory = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name
-                            val txType = parsed.type
-                            val tx = TransactionEntry(
-                                title = parsed.title,
-                                amount = parsed.amount,
-                                category = finalCategory,
-                                type = txType,
-                                smsSender = sender,
-                                smsBody = body,
-                                timestamp = targetTime,
-                                note = "[Acc: $walletName]"
-                            )
-                            pendingDatabaseInserts.add(tx)
-                            duplicateIndex.add(tx)
-                            adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
-                            newImportedFingerprints.add("${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}")
-                            matchedCount++
-                        }
-                        // Wallet/PF balance sync — creates a Balance Sync snapshot whenever the
-                        // SMS reported the resulting balance (e.g. wallet "Updated balance: Rs.X"
-                        // on a payment, or the PF passbook running total). Previously this only
-                        // covered "PF Contribution" and was disabled entirely, so ordinary wallet
-                        // transactions (Zomato Money, Paytm, etc.) that mention their post-transaction
-                        // balance never synced the wallet's tracked balance at all.
-                        if (parsed.availableBalance != null && enableBalanceSync.value && !matchesSmsBlocklistPattern(walletName)) {
-                            val walAcc = repository.getAccountByRef(parsed.accountRef ?: "")
-                                ?: allAccounts.value.find { it.name == walletName }
-                            if (walAcc != null) {
-                                repository.insertTransactions(pendingDatabaseInserts)
-                                pendingDatabaseInserts.clear()
-                                val inserted = createBalanceAdjustIfNeeded(walAcc, parsed.availableBalance!!, targetTime + 1, body, sender)
-                                if (inserted) {
-                                    newImportedFingerprints.add("Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}")
-                                    matchedCount++
-                                }
-                            }
+                // Wallet/PF balance sync — creates a Balance Sync snapshot whenever the
+                // SMS reported the resulting balance (e.g. wallet "Updated balance: Rs.X"
+                // on a payment, or the PF passbook running total). Previously this only
+                // covered "PF Contribution" and was disabled entirely, so ordinary wallet
+                // transactions (Zomato Money, Paytm, etc.) that mention their post-transaction
+                // balance never synced the wallet's tracked balance at all.
+                if (parsed.availableBalance != null && enableBalanceSync.value && !matchesSmsBlocklistPattern(walletName)) {
+                    val walAcc = repository.getAccountByRef(parsed.accountRef ?: "")
+                        ?: allAccounts.value.find { it.name == walletName }
+                    if (walAcc != null) {
+                        repository.insertTransactions(pendingDatabaseInserts)
+                        pendingDatabaseInserts.clear()
+                        val inserted = createBalanceAdjustIfNeeded(walAcc, parsed.availableBalance!!, targetTime + 1, body, sender)
+                        if (inserted) {
+                            newImportedFingerprints.add("Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|${targetTime + 1}")
                         }
                     }
-                    cursor.close()
-                    repository.insertTransactions(pendingDatabaseInserts)
                 }
-
-                if (newImportedFingerprints.isNotEmpty()) {
-                    _recentlyImportedFingerprints.value = newImportedFingerprints
-                }
-                if (matchedCount > 0) {
-                    _toastMessage.emit("Imported $matchedCount wallet transaction(s)!")
-                } else {
-                    _toastMessage.emit("Wallets scan complete. No new entries found.")
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Wallets scan failed: ${e.message}", e)
-                _toastMessage.emit("Wallets scan failed. Check SMS permission.")
-            } finally {
-                _isWalletPfScanning.value = false
-                playScanCompleteSound()
             }
+            cursor.close()
+            repository.insertTransactions(pendingDatabaseInserts)
         }
+        return newImportedFingerprints
     }
 
     /**
@@ -2911,7 +2923,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 it.title == "Balance Sync Adjustment" && it.timestamp == adjTimestamp && it.getAccountName() == accountName
             }
             if (alreadyExists) {
-                _toastMessage.emit("Already recorded for $accountName — no duplicate created.")
+                _toastMessage.emit("Already recorded for $accountName. No duplicate created.")
                 return@launch
             }
             val isIncome = delta > 0
@@ -3015,15 +3027,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     null, null, "date DESC"
                 )
 
-                val cal = java.util.Calendar.getInstance().apply {
-                    set(java.util.Calendar.DAY_OF_MONTH, 1)
-                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                    set(java.util.Calendar.MINUTE, 0)
-                    set(java.util.Calendar.SECOND, 0)
-                    set(java.util.Calendar.MILLISECOND, 0)
-                    add(java.util.Calendar.MONTH, -(monthsBack - 1))
-                }
-                val cutoffTime = cal.timeInMillis
+                val cutoffTime = scanCutoff(monthsBack)
                 var matchedCount = 0
                 val newImportedFingerprints = mutableSetOf<String>()
                 val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
@@ -3308,7 +3312,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         parsed.availableLimit?.let { repository.updateAccountAvailableLimit(limitAcc.id, it) }
                         _toastMessage.emit("Balance updated for ${limitAcc.name}.")
                     } else {
-                        _toastMessage.emit("Balance Sync is off — limits noted for ${limitAcc.name}.")
+                        _toastMessage.emit("Balance Sync is off, limits noted for ${limitAcc.name}.")
                     }
                 } else {
                     _toastMessage.emit("Account not found for ref ${parsed.accountRef}.")
@@ -3322,7 +3326,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             if (walletName == null) {
                 _toastMessage.emit("SMS import skipped because this wallet is blocked from tracking.")
                 addNotification("SMS Import Skipped",
-                    "Wallet blocked — ₹${parsed.amount} at ${parsed.title} not imported.\nAccount ref: ${parsed.accountRef ?: "—"}")
+                    "Wallet blocked: ₹${parsed.amount} at ${parsed.title} not imported.\nAccount ref: ${parsed.accountRef ?: "none"}")
                 return
             }
             val potentialDuplicates = repository.getPotentialDuplicates(parsed.amount, parsed.type, targetTime)
@@ -3364,7 +3368,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 if (newFingerprints.isNotEmpty()) _recentlyImportedFingerprints.value = newFingerprints
                 _toastMessage.emit("Detected potential duplicate transaction of ₹${parsed.amount} at ${parsed.title}. Skipped.")
                 addNotification("SMS Import Skipped",
-                    "Duplicate detected — ₹${parsed.amount} at ${parsed.title} already exists.\nBody: ${smsBody.take(80)}${if (smsBody.length > 80) "…" else ""}")
+                    "Duplicate detected: ₹${parsed.amount} at ${parsed.title} already exists.\nBody: ${smsBody.take(80)}${if (smsBody.length > 80) "…" else ""}")
                 return
             }
 
@@ -3429,6 +3433,15 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // ── CSV Backup / Restore ──────────────────────────────────────────────────
 
+    /** The name the user gave the file; the URI itself often holds only a number. */
+    private fun exportedFileName(context: android.content.Context, uri: android.net.Uri): String {
+        val name = runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull()
+        return name?.takeIf { it.isNotBlank() } ?: "Saved to the folder you picked"
+    }
+
     /** Writes accounts + transactions as a plain CSV to the URI chosen by the user (SAF CreateDocument). */
     fun exportBackupToUri(context: android.content.Context, uri: android.net.Uri) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -3484,30 +3497,16 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val txCount = transactions.size
                 val budgetCount = budgets.size
                 val customCatCount = customCategories.size
-                _toastMessage.emit("Backup saved — ${accounts.size} accounts, $txCount transactions, $budgetCount budgets, $customCatCount custom categories.")
-                val fileName = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "backup.csv"
-                addNotification("Manual Backup (CSV)", "Exported: $fileName\n${accounts.size} accounts, $txCount transactions, $budgetCount budgets.")
+                fun count(n: Int, one: String, many: String = one + "s") = "$n ${if (n == 1) one else many}"
+                val summary = listOf(
+                    count(txCount, "record"), count(accounts.size, "account"), count(budgetCount, "budget"),
+                    count(customCatCount, "custom category", "custom categories")
+                ).joinToString(" · ")
+                _toastMessage.emit("CSV exported: ${count(txCount, "record")}")
+                addNotification("CSV Exported", "${exportedFileName(context, uri)}\n$summary")
             } catch (e: Exception) {
                 Log.e(TAG, "Export backup failed: ${e.message}", e)
                 _toastMessage.emit("Export failed: ${e.message}")
-            }
-        }
-    }
-
-    /** Reads a backup (created by exportBackupToUri) and fully restores accounts + transactions. Auto-detects JSON vs CSV. */
-    fun restoreFromBackupUri(context: android.content.Context, uri: android.net.Uri) {
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val content = context.contentResolver.openInputStream(uri)?.use { it.bufferedReader().readText() }
-                    ?: run { _toastMessage.emit("Could not open backup file."); return@launch }
-                if (content.trimStart().startsWith("{")) {
-                    restoreFromJsonContent(content, cleanRestore = false) { _, _ -> }
-                } else {
-                    restoreFromCsvLines(content.lineSequence(), cleanRestore = false) { _, _ -> }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Restore backup failed: ${e.message}", e)
-                _toastMessage.emit("Restore failed: ${e.message}")
             }
         }
     }

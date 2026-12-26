@@ -5,6 +5,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import com.example.ui.AppStyleProvider
 
 private val DarkColorScheme = darkColorScheme(
     primary = DarkPrimary,
@@ -18,7 +19,14 @@ private val DarkColorScheme = darkColorScheme(
     onPrimaryContainer = DarkOnPrimaryContainer,
     surfaceVariant = DarkSurfaceVariant,
     onSurfaceVariant = DarkOnSurface,
-    outline = DarkOutline
+    outline = DarkOutline,
+    outlineVariant = DarkOutline,
+    // Material's own windows, menus and pickers, which are purple-grey by default.
+    surfaceContainerLowest = DarkBackground,
+    surfaceContainerLow = DarkSurface,
+    surfaceContainer = DarkSurfaceVariant,
+    surfaceContainerHigh = DarkSurfaceVariant,
+    surfaceContainerHighest = DarkOutline
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -44,6 +52,6 @@ fun MyApplicationTheme(
     MaterialTheme(
         colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme,
         typography = Typography,
-        content = content
+        content = { AppStyleProvider(content) }
     )
 }

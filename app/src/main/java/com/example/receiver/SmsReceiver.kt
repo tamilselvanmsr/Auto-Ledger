@@ -64,6 +64,7 @@ class SmsReceiver : BroadcastReceiver() {
                 try {
                     importSms(appContext, body, sender, timestampMillis)
                     updateUpcoming(appContext, body, sender, timestampMillis)
+                    com.example.widget.Widgets.update(appContext)
                 } catch (e: Exception) {
                     Log.e("SmsReceiver", "Importing an incoming SMS failed: ${e.message}", e)
                 } finally {

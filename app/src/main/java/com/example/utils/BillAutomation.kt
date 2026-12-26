@@ -88,7 +88,7 @@ object BillAutomation {
     fun doneRowKey(entryId: Long) = "done-$entryId"
     fun newRows(context: Context): Set<String> = storedSet(context, NEW_ROWS_PREF_KEY)
     fun clearNewRows(context: Context) = prefs(context).edit().remove(NEW_ROWS_PREF_KEY).apply()
-    private fun markNew(context: Context, rowKey: String) = addToSet(context, NEW_ROWS_PREF_KEY, rowKey)
+    fun markNew(context: Context, rowKey: String) = addToSet(context, NEW_ROWS_PREF_KEY, rowKey)
 
     private fun money(amount: Double) = "₹" + String.format(Locale.US, "%,.2f", amount)
     private fun day(millis: Long) = SimpleDateFormat("d MMM yyyy", Locale.getDefault()).format(Date(millis))
@@ -427,6 +427,7 @@ class BillActionReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 BillAutomation.answer(appContext, intent)
+                com.example.widget.Widgets.update(appContext)
             } catch (e: Exception) {
                 Log.w("BillAutomation", "Bill answer failed: ${e.message}", e)
             } finally {
