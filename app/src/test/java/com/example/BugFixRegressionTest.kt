@@ -8,6 +8,9 @@ import com.example.data.BudgetEntry
 import com.example.data.FinanceDatabase
 import com.example.data.FinanceRepository
 import com.example.data.TransactionEntry
+import com.example.utils.DebitCards
+import com.example.utils.SkippedSms
+import com.example.utils.SkippedSmsEntry
 import com.example.utils.SmsFilterUtility
 import com.example.utils.SmsParser
 import com.example.utils.accountFromBackupJson
@@ -116,6 +119,52 @@ class BugFixRegressionTest {
         assertEquals(account.name, viewModel.ensureAccountExists("9553", "HD-HDFC-T", body))
         viewModel.setAccountSmsTrackingBlocked(account, true)
         repeat(3) { assertNull(viewModel.ensureAccountExists("9553", "HD-HDFC-T", body)) }
+    }
+
+    @Test fun `a debit card once taken for a credit card is corrected, with its records`() = withDatabase { db ->
+        val dao = db.financeDao()
+        val debitSms = "Withdrawn Rs.2500 From HDFC Bank Card x4321 At A PLACE On 2025-12-31:20:40:59 Bal Rs.7650.40 Not You? SMS BLOCK DC 4321 to 7300000000"
+        val creditSms = "Rs.99 spent on HDFC Bank Card x1111 at SHOP on 2025-12-31. Not You? SMS BLOCK CC 1111 to 7300000000"
+        fun card(name: String, digits: String, limit: Double = 0.0) = Account(name = name, balance = 0.0, type = "CREDIT_CARD", lastFour = digits, creditLimit = limit)
+        dao.insertAccounts(listOf(card("HDFC CC ·4321", "4321"), card("HDFC CC ·1111", "1111"), card("HDFC CC ·2222", "2222", limit = 5000.0), card("My card", "3333")))
+        dao.insertTransactions(
+            listOf("HDFC CC ·4321" to debitSms, "HDFC CC ·1111" to creditSms, "HDFC CC ·2222" to debitSms, "My card" to debitSms).map { (account, body) ->
+                tx("Cash", 2500.0, account).copy(smsBody = body, smsSender = "VM-HDFCBK-S")
+            }
+        )
+        dao.insertTransaction(tx("Moved", 10.0, "Cash").copy(type = "TRANSFER", note = "[Acc: Cash][To: HDFC CC ·4321][T:A]"))
+        assertEquals(listOf("HDFC CC ·4321" to "HDFC Card ·4321"), DebitCards.correctMistyped(app, dao))
+        assertEquals(
+            mapOf("HDFC Card ·4321" to "DEBIT_CARD", "HDFC CC ·1111" to "CREDIT_CARD", "HDFC CC ·2222" to "CREDIT_CARD", "My card" to "CREDIT_CARD"),
+            dao.getAllAccountsOnce().associate { it.name to it.type }
+        )
+        val records = dao.getAllTransactionsOnce()
+        assertEquals(setOf("HDFC Card ·4321", "HDFC CC ·1111", "HDFC CC ·2222", "My card", "Cash"), records.map { it.getAccountName() }.toSet())
+        assertEquals("[Acc: Cash][To: HDFC Card ·4321][T:A]", records.single { it.type == "TRANSFER" }.note)
+        assertEquals("once is enough", emptyList<Pair<String, String>>(), DebitCards.correctMistyped(app, dao))
+    }
+
+    @Test fun `a debit card doesn't repeat its bank account's balance`() = withDatabase { db ->
+        val dao = db.financeDao()
+        val card = Account(name = "HDFC Card ·4321", balance = 0.0, type = "DEBIT_CARD", lastFour = "4321")
+        dao.insertAccount(card)
+        assertTrue("the only account of its bank", DebitCards.keepsBalance(dao, card, "VM-HDFCBK-S"))
+        dao.insertAccount(Account(name = "HDFC Bank ·8765", balance = 0.0, type = "BANK", lastFour = "8765"))
+        assertFalse(DebitCards.keepsBalance(dao, card, "VM-HDFCBK-S"))
+        assertTrue("another bank's", DebitCards.keepsBalance(dao, card, "VM-SBIBNK-S"))
+    }
+
+    @Test fun `SMS skipped before their bank was known are imported once`() = runBlocking {
+        val dao = FinanceDatabase.getDatabase(app).financeDao()
+        val now = System.currentTimeMillis()
+        val known = SkippedSmsEntry("AX-SBYONO-S", "Your Ac x4321 debited Rs.1,700.00 for transfer to My HDF Ac x8765 dt 01.02.26 Ref 600000000001.", now, "Bank not recognised")
+        val unknown = SkippedSmsEntry("AX-NOBANK-S", "Your Ac x4321 debited Rs.55.00 for transfer to a friend Ref 600000000003.", now, "Bank not recognised")
+        SkippedSms.add(app, listOf(known, unknown))
+        val viewModel = FinanceViewModel(app)
+        repeat(2) { viewModel.importRecognisedSms() }
+        val record = dao.getAllTransactionsOnce().single { it.smsSender == known.sender }
+        assertEquals(listOf("My HDF", "EXPENSE", "SBI Bank ·4321"), listOf(record.title, record.type, record.getAccountName()))
+        assertEquals(listOf(unknown), SkippedSms.entries.value)
     }
 
     @Test fun `SMS blocklist patterns match by start, end or anywhere`() {

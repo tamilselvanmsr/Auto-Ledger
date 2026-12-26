@@ -226,6 +226,19 @@ interface FinanceDao {
     @Update
     suspend fun updateAccount(account: Account)
 
+    /** Saves [account], which was called [oldName], and has its records and transfers follow the new name. */
+    @Transaction
+    suspend fun renameAccount(account: Account, oldName: String) {
+        updateAccount(account)
+        if (account.name != oldName) renameAccountInNotes(oldName, account.name)
+    }
+
+    @Query(
+        "UPDATE transactions SET note = REPLACE(REPLACE(note, '[Acc: ' || :oldName || ']', '[Acc: ' || :newName || ']'), " +
+            "'[To: ' || :oldName || ']', '[To: ' || :newName || ']') WHERE instr(note, ': ' || :oldName || ']') > 0"
+    )
+    suspend fun renameAccountInNotes(oldName: String, newName: String)
+
     @Query("DELETE FROM accounts WHERE id = :id")
     suspend fun deleteAccountById(id: String)
 

@@ -20,6 +20,7 @@ import com.example.utils.PdfExporter
 import com.example.utils.SecurityUtils
 import com.example.utils.defaultBackupFolder
 import com.example.utils.moveBackupsFromOldDefaultFolder
+import com.example.utils.DebitCards
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isSmsTrackingBlocked
 import com.example.utils.matchesSmsBlocklist
@@ -2403,16 +2404,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             }
             if (db.financeDao().countTransactionsWithSmsBody(entry.body) == 0) {
                 DemoData.clearIfActive(getApplication(), db.financeDao())
-                val tx = TransactionEntry(
-                    title = parsed.title,
-                    amount = parsed.amount,
-                    category = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name,
-                    type = parsed.type,
-                    smsSender = entry.sender,
-                    smsBody = entry.body,
-                    timestamp = parsed.parsedTimestamp ?: entry.timestamp,
-                    note = "[Acc: $accountName]"
-                )
+                val tx = recordOf(entry, parsed, accountName)
                 repository.insertTransaction(tx)
                 adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
                 _toastMessage.emit("Imported: ${tx.title}")
@@ -2420,6 +2412,69 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             }
             SkippedSms.dismiss(getApplication(), entry)
         }
+    }
+
+    private fun recordOf(entry: SkippedSmsEntry, parsed: com.example.utils.SmsParsingResult, accountName: String) = TransactionEntry(
+        title = parsed.title,
+        amount = parsed.amount,
+        category = applyMerchantRulesToCategory(parsed.title, parsed.type) ?: parsed.category.name,
+        type = parsed.type,
+        smsSender = entry.sender,
+        smsBody = entry.body,
+        timestamp = parsed.parsedTimestamp ?: entry.timestamp,
+        note = "[Acc: $accountName]"
+    )
+
+    /** On opening the app: puts right what an earlier version read wrongly from SMS, or couldn't read at all. */
+    fun catchUpOnSms() {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                correctDebitCards()
+                if (_isPaidFeaturesEnabled.value) importRecognisedSms()
+            } catch (e: Exception) {
+                Log.e(TAG, "Catching up on earlier SMS failed: ${e.message}", e)
+            }
+        }
+    }
+
+    private suspend fun correctDebitCards() {
+        DebitCards.correctMistyped(getApplication(), db.financeDao()).forEach { (oldName, newName) ->
+            createdAccountsCache.clear() // it may hold the old name
+            val renamed = if (newName == oldName) "Its type is corrected." else "It's now $newName, with all its records."
+            addNotification("Debit Card Corrected", "$oldName is a debit card, not a credit card. $renamed")
+        }
+    }
+
+    /** Imports the SMS that were only skipped because their bank wasn't known yet. */
+    internal suspend fun importRecognisedSms() {
+        val readable = SkippedSms.readableNow(getApplication())
+        if (readable.isEmpty()) return
+        DemoData.clearIfActive(getApplication(), db.financeDao())
+        val duplicateIndex = TransactionDuplicateIndex(repository.getAllTransactionsOnce())
+        val added = mutableListOf<TransactionEntry>()
+        for (entry in readable) {
+            val parsed = SmsParser.parseOffline(entry.body, entry.sender, entry.timestamp) ?: continue
+            if (parsed.isBalanceUpdate || isWalletOrPfResult(parsed)) continue
+            // Null when the user blocked this account or sender: the SMS then leaves the list without a record.
+            val account = if (matchesSmsBlocklistPattern(entry.sender)) null else ensureAccountExists(parsed.accountRef, entry.sender, entry.body)
+            if (account != null) {
+                val tx = recordOf(entry, parsed, account)
+                val reference = SmsParser.getReferenceNumber(entry.body)
+                if (!duplicateIndex.isDuplicate(entry.body, tx.title, tx.amount, tx.type, tx.timestamp, reference, account)) {
+                    repository.insertTransaction(tx)
+                    duplicateIndex.add(tx)
+                    adjustCcAvailableLimit(tx.note, tx.amount, tx.type, reverse = false, txTimestamp = tx.timestamp)
+                    added += tx
+                }
+            }
+            SkippedSms.dismiss(getApplication(), entry)
+        }
+        if (added.isEmpty()) return
+        _recentlyImportedFingerprints.value = added.mapTo(mutableSetOf()) { "${it.title}|${it.amount}|${it.type}|${it.timestamp}" }
+        val count = if (added.size == 1) "1 SMS that was" else "${added.size} SMS that were"
+        addNotification("SMS Import", "Imported $count skipped before, as the bank is recognised now:\n" + added.joinToString("\n") { "${it.title} ₹${String.format("%.2f", it.amount)}" })
+        _toastMessage.emit("Imported $count skipped before")
+        reportUpcomingChanges(BillAutomation.process(getApplication(), db.financeDao(), emptyList(), since = added.minOf { it.timestamp } - 4 * 24 * 60 * 60 * 1000L))
     }
 
     fun scanDeviceSmsInbox(context: android.content.Context, monthsBack: Int = 3, includeWallets: Boolean = true) {
@@ -2617,7 +2672,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                             // not in SMS-inbox (newest-first) order.
                             if (item.parsedAvailableBalance != null && item.parsedAccountRef != null) {
                                 val txAcct = repository.getAccountByLastFour(item.parsedAccountRef)
-                                if (txAcct != null && txAcct.type != "CREDIT_CARD") {
+                                if (txAcct != null && DebitCards.keepsBalance(db.financeDao(), txAcct, item.tx.smsSender ?: "")) {
                                     pendingInlineSyncs.add(
                                         PendingInlineSync(txAcct, item.parsedAvailableBalance, item.tx.timestamp + 1L, item.tx.smsBody ?: "", item.tx.smsSender ?: "")
                                     )
@@ -2750,6 +2805,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                     _toastMessage.emit("Scan complete. No new transaction messages found.")
                 }
                 reportUpcomingChanges(upcoming)
+                correctDebitCards()
                 cleanupEmptyDefaultAccounts()
             } catch (e: Exception) {
                 Log.e(TAG, "SMS scan failed: ${e.message}", e)
@@ -3410,7 +3466,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 val balAcc = repository.getAccountByLastFour(parsed.accountRef)
                     ?: repository.getAccountByRef(parsed.accountRef)
                     ?: allAccounts.value.find { it.name == walletName }
-                if (balAcc != null && balAcc.type != "CREDIT_CARD") {
+                if (balAcc != null && DebitCards.keepsBalance(db.financeDao(), balAcc, sender)) {
                     val bsTs = targetTime + 1L
                     if (createBalanceAdjustIfNeeded(balAcc, parsed.availableBalance!!, bsTs, smsBody, sender)) {
                         newFingerprints += "Balance Sync|${parsed.availableBalance!!}|BALANCE_UPDATE|$bsTs"

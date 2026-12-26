@@ -141,14 +141,31 @@ object BillMatcher {
         }.singleOrNull()
 
     /** [debit] turned into a transfer to [income]'s card. The tag keeps the card's SMS from being imported again by a rescan. */
-    fun asCardTransfer(debit: TransactionEntry, income: TransactionEntry): TransactionEntry {
+    fun asCardTransfer(debit: TransactionEntry, income: TransactionEntry): TransactionEntry = asTransfer(debit, income, "$CARD_PAYMENT_REF${income.timestamp}")
+
+    /** [debit] turned into a transfer to [income]'s account. */
+    fun asTransfer(debit: TransactionEntry, income: TransactionEntry, incomeReference: String?): TransactionEntry {
         val note = if (debit.note?.contains("[Acc: ") == true) debit.note else "${debit.note.orEmpty()}[Acc: ${debit.getAccountName()}]"
         return debit.copy(
             type = "TRANSFER",
             category = "TRANSFER",
-            note = "$note[To: ${income.getAccountName()}][T:A][IncRef: $CARD_PAYMENT_REF${income.timestamp}]"
+            note = "$note[To: ${income.getAccountName()}][T:A]" + incomeReference?.let { "[IncRef: $it]" }.orEmpty()
         )
     }
+
+    private val TO_ACCOUNT_REGEX =
+        Regex("\\btransfer(?:red)?\\s+to\\s+[^.;]{0,40}?\\b(?:a/c|ac|acct|account)\\s*(?:no\\.?\\s*)?[x*]*([0-9]{3,4})\\b", RegexOption.IGNORE_CASE)
+
+    /** The last digits of the account that the debit [tx] went to, from "debited … for transfer to My HDF Ac x1234". */
+    fun transferTarget(tx: TransactionEntry): String? = if (tx.type == "EXPENSE") TO_ACCOUNT_REGEX.find(tx.smsBody.orEmpty())?.groupValues?.get(1) else null
+
+    /** The one credit in [account] that [debit] arrived as, or null when there's none or more than one could be it. */
+    fun creditOf(debit: TransactionEntry, account: String, others: List<TransactionEntry>): TransactionEntry? = others.filter { tx ->
+        tx.type == "INCOME" && sameAmount(tx.amount, debit.amount) && tx.getAccountName() == account && abs(tx.timestamp - debit.timestamp) < TRANSFER_WINDOW_MS
+    }.singleOrNull()
+
+    /** The import takes a credit this close to its transfer for the same one (see isDuplicateImportedTransaction). */
+    private const val TRANSFER_WINDOW_MS = 4 * 60 * 60 * 1000L
 
     const val CARD_PAYMENT_REF = "CCP"
 }

@@ -1,12 +1,12 @@
 package com.example
 
 import android.app.Application
+import android.appwidget.AppWidgetHostView
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.View
-import android.widget.FrameLayout
-import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.RemoteViews
 import android.widget.TextView
 import androidx.compose.material.icons.Icons
@@ -15,6 +15,7 @@ import androidx.compose.material.icons.filled.CreditCard
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.ui.graphics.Color
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.Account
 import com.example.data.BudgetEntry
 import com.example.data.FinanceDatabase
 import com.example.data.RecurringTransaction
@@ -31,6 +32,7 @@ import java.util.Locale
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -66,11 +68,13 @@ class WidgetsTest {
         prefs.edit().clear().commit()
     }
 
+    private fun month(data: WidgetData = sample, width: Int = 340, height: Int = 160) = Widgets.monthViews(app, WidgetLook(app), data, width, height)
+
     private fun draw(name: String, views: RemoteViews, widthDp: Int, heightDp: Int): View {
         val density = app.resources.displayMetrics.density
         val width = (widthDp * density).toInt()
         val height = (heightDp * density).toInt()
-        val view = views.apply(app, FrameLayout(app))
+        val view = views.apply(app, AppWidgetHostView(app))
         view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
         view.layout(0, 0, width, height)
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -82,41 +86,61 @@ class WidgetsTest {
 
     private fun View.textOf(id: Int) = findViewById<TextView>(id).text.toString()
 
-    @Test fun `this month shows spending, budget and balance`() {
-        val view = draw("month-dark", Widgets.monthViews(app, WidgetLook(app), sample, 160), 340, 160)
-        assertEquals("DECEMBER · SPENT", view.textOf(R.id.month_label))
+    /** A list row's ids are its own: looked up from the widget they give the picker's sample row. */
+    private fun View.firstBill(): View = findViewById<ListView>(R.id.bills_list).getChildAt(0)
+
+    @Test fun `this month leads with the balance and explains the budget bar`() {
+        val view = draw("month-dark", month(), 340, 160)
+        assertEquals("₹84,310", view.textOf(R.id.month_balance))
+        assertEquals("₹52,000", view.textOf(R.id.month_received))
         assertEquals("₹19,480", view.textOf(R.id.month_spent))
         assertEquals("₹10,520", view.textOf(R.id.month_left))
-        assertEquals("₹84,310", view.textOf(R.id.month_balance))
+        assertEquals("December budget", view.textOf(R.id.month_note))
+        assertEquals("65% of ₹30,000 used", view.textOf(R.id.month_used))
         prefs.edit().putString("theme_mode", "gold").commit()
-        val over = draw("month-gold", Widgets.monthViews(app, WidgetLook(app), sample.copy(budgetSpent = 31250.0, spent = 31250.0), 160), 340, 160)
+        val over = draw("month-gold", month(sample.copy(budgetSpent = 31250.0, spent = 31250.0)), 340, 160)
         assertEquals("Over budget", over.textOf(R.id.month_left_label))
         assertEquals("₹1,250", over.textOf(R.id.month_left))
-        val low = draw("month-low", Widgets.monthViews(app, WidgetLook(app), sample, 90), 340, 90)
-        assertEquals(View.GONE, low.findViewById<View>(R.id.month_details).visibility)
-        val plain = draw("month-no-budget", Widgets.monthViews(app, WidgetLook(app), sample.copy(budget = 0.0), 160), 340, 160)
+        prefs.edit().putString("theme_mode", "light").commit()
+        draw("month-light", month(sample.copy(balance = 1284310.0, received = 152000.0)), 380, 190)
+        val plain = draw("month-no-budget", month(sample.copy(budget = 0.0)), 340, 160)
         assertEquals(View.GONE, plain.findViewById<View>(R.id.month_bar).visibility)
+        assertEquals("Received and spent in December", plain.textOf(R.id.month_note))
+    }
+
+    @Test fun `a small month widget keeps the balance and what fits`() {
+        fun View.shows(id: Int) = findViewById<View>(id).visibility == View.VISIBLE
+        val middle = draw("month-middle", month(height = 130), 340, 130)
+        assertEquals(listOf(true, false), listOf(middle.shows(R.id.month_details), middle.shows(R.id.month_budget)))
+        val low = draw("month-low", month(height = 104), 340, 104)
+        assertEquals(listOf(false, true), listOf(low.shows(R.id.month_details), low.shows(R.id.month_budget)))
+        val narrow = draw("month-narrow", month(width = 250), 250, 160)
+        assertEquals(false, narrow.shows(R.id.month_balance_box))
+        assertEquals("₹84,310", narrow.textOf(R.id.month_balance))
     }
 
     @Test fun `amounts are hidden while App Lock is on, unless allowed`() {
         prefs.edit().putBoolean("app_lock_enabled", true).commit()
-        val hidden = draw("month-hidden", Widgets.monthViews(app, WidgetLook(app), sample, 160), 340, 160)
+        val hidden = draw("month-hidden", month(), 340, 160)
         listOf(R.id.month_spent, R.id.month_left, R.id.month_received, R.id.month_balance).forEach { assertEquals(Widgets.HIDDEN, hidden.textOf(it)) }
-        val bills = draw("bills-hidden", Widgets.billsViews(app, WidgetLook(app), sample, 180), 340, 180)
-        assertEquals(Widgets.HIDDEN, bills.textOf(R.id.bill_amount))
+        assertEquals("", hidden.textOf(R.id.month_used))
+        val bills = draw("bills-hidden", Widgets.billsViews(app, WidgetLook(app), sample), 340, 180)
+        assertEquals(Widgets.HIDDEN, bills.firstBill().textOf(R.id.bill_amount))
         prefs.edit().putBoolean(Widgets.HIDE_AMOUNTS_PREF, false).commit()
-        assertEquals("₹19,480", draw("month-allowed", Widgets.monthViews(app, WidgetLook(app), sample, 160), 340, 160).textOf(R.id.month_spent))
+        assertEquals("₹19,480", draw("month-allowed", month(), 340, 160).textOf(R.id.month_spent))
     }
 
-    @Test fun `upcoming shows as many bills as fit`() {
-        val look = WidgetLook(app)
-        val view = draw("bills-dark", Widgets.billsViews(app, look, sample, 180), 340, 180)
-        assertEquals(3, view.findViewById<LinearLayout>(R.id.bills_list).childCount)
-        assertEquals("Tomorrow", view.textOf(R.id.bill_due))
+    @Test fun `upcoming lists every bill and scrolls`() {
+        val many = sample.copy(bills = List(3) { sample.bills }.flatten())
+        val view = draw("bills-dark", Widgets.billsViews(app, WidgetLook(app), many), 340, 180)
+        val list = view.findViewById<ListView>(R.id.bills_list)
+        assertEquals(12, list.adapter.count)
+        assertTrue("more than fits: ${list.childCount}", list.childCount in 3..4 && list.canScrollVertically(1))
+        assertEquals("Tomorrow", view.firstBill().textOf(R.id.bill_due))
         assertEquals("3 due this week", view.textOf(R.id.bills_count))
-        assertEquals(4, draw("bills-tall", Widgets.billsViews(app, look, sample, 260), 340, 260).findViewById<LinearLayout>(R.id.bills_list).childCount)
+        assertEquals(30, Widgets.billRows(app, WidgetLook(app), sample.copy(bills = List(20) { sample.bills }.flatten())).size)
         prefs.edit().putString("theme_mode", "light").commit()
-        val none = draw("bills-empty", Widgets.billsViews(app, WidgetLook(app), sample.copy(bills = emptyList(), dueSoon = 0), 160), 340, 160)
+        val none = draw("bills-empty", Widgets.billsViews(app, WidgetLook(app), sample.copy(bills = emptyList(), dueSoon = 0)), 340, 160)
         assertEquals(View.VISIBLE, none.findViewById<View>(R.id.bills_empty).visibility)
     }
 
@@ -142,7 +166,11 @@ class WidgetsTest {
             startDate = today + inDays * day, endDate = today + inDays * day, autoLog = automatic
         )
         listOf(bill("Later", 20), bill("Soon", 2), bill("Not a bill", 1, automatic = true)).forEach { dao.insertRecurringTransaction(it) }
+        listOf("BANK" to "Bank", "DEBIT_CARD" to "Card").forEach { (type, name) -> dao.insertAccount(Account(name = name, balance = 500.0, type = type)) }
         val data = Widgets.read(app, now)
+        val accounts = dao.getAllAccountsOnce()
+        val balances = computeWalletBalances(dao.getAllTransactionsOnce(), accounts, true)
+        assertEquals("the same total as Net Wallet Assets", accounts.sumOf { balances[it.name] ?: 0.0 }, data.balance, 0.001)
         assertEquals(listOf(350.0, 350.0, 1000.0, 900.0), listOf(data.spent, data.budgetSpent, data.budget, data.received))
         assertEquals(listOf("Soon", "Later"), data.bills.map { it.title })
         assertEquals(1, data.dueSoon)

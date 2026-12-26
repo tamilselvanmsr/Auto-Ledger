@@ -13,6 +13,7 @@ import com.example.data.TransactionEntry
 import com.example.utils.BillAutomation
 import com.example.utils.IncomingSms
 import com.example.utils.SmsParser
+import com.example.utils.DebitCards
 import com.example.utils.inferSmsBankCode
 import com.example.utils.isDuplicateImportedTransaction
 import com.example.utils.isProActive
@@ -345,7 +346,7 @@ class SmsReceiver : BroadcastReceiver() {
                 // Sync for PURE balance-notification SMS (isBalanceUpdate == true),
                 // silently skipping this for every live-received regular
                 // transaction that happened to also report its resulting balance.
-                if (balanceSyncEnabled && parsed.availableBalance != null && linkedAcc != null && linkedAcc.type != "CREDIT_CARD") {
+                if (balanceSyncEnabled && parsed.availableBalance != null && linkedAcc != null && DebitCards.keepsBalance(dao, linkedAcc, sender)) {
                     val bsTs = targetTime + 1L
                     val prevSnap = dao.getLatestBalanceAnchorAmount(linkedAcc.name)
                     val expectedBalance = computeExpectedBalanceBeforeSync(dao, linkedAcc, prevSnap, bsTs)

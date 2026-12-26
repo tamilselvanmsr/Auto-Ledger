@@ -145,6 +145,7 @@ object BillAutomation {
         SkippedSms.add(context, skipped)
 
         mergeCardPayments(dao, since, now, result)
+        mergeOwnTransfers(dao, since, now, result)
         settleBills(context, dao, now, askDays, result)
         settleConfirmedBills(context, dao, confirmations, now, askDays, result)
         result
@@ -259,6 +260,20 @@ object BillAutomation {
                 nearby.remove(debit)
                 result.messages += "Card payment merged" to "${debit.getAccountName()} to $card\n${money(debit.amount)} is now one transfer"
             }
+    }
+
+    /** Turns a debit "for transfer to" another of the user's accounts and the credit there into one transfer, so it counts as neither. */
+    private suspend fun mergeOwnTransfers(dao: FinanceDao, since: Long, now: Long, result: BillAutomationResult) {
+        val nearby = dao.getTransactionsBetween(since - BillMatcher.DAY_MS, now + BillMatcher.DAY_MS).toMutableList()
+        val accounts = dao.getAllAccountsOnce()
+        nearby.filter { it.timestamp >= since }.forEach { debit ->
+            val lastFour = BillMatcher.transferTarget(debit) ?: return@forEach
+            val account = accounts.filter { it.lastFour?.endsWith(lastFour) == true && it.name != debit.getAccountName() }.singleOrNull() ?: return@forEach
+            val credit = BillMatcher.creditOf(debit, account.name, nearby) ?: return@forEach
+            dao.replaceWithTransfer(BillMatcher.asTransfer(debit, credit, SmsParser.getReferenceNumber(credit.smsBody)), credit.id)
+            nearby.remove(credit)
+            result.messages += "Transfer merged" to "${debit.getAccountName()} to ${account.name}\n${money(debit.amount)} is now one transfer"
+        }
     }
 
     // ── Marking paid ──────────────────────────────────────────────────────────

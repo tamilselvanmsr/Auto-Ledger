@@ -892,6 +892,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             showFirstRunConsent = true
         } else {
             viewModel.startTourIfPending()
+            viewModel.catchUpOnSms()
         }
     }
     val dashboardListState = rememberLazyListState()
@@ -4890,20 +4891,23 @@ private fun AnalyticsOverviewSection(
                         Spacer(Modifier.width(13.dp))
                         Column(Modifier.weight(1f)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    item.category.displayName, Modifier.weight(1f), fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
-                                    color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                AmountText(decFormat.format(item.total), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.textSecondary)
+                                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        item.category.displayName, Modifier.weight(1f, fill = false), fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.sp,
+                                        color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        String.format(Locale.getDefault(), "%.1f%%", item.percentage * 100),
+                                        Modifier.padding(start = 7.dp).background(color.copy(alpha = 0.18f), RoundedCornerShape(50)).padding(horizontal = 7.dp, vertical = 1.dp),
+                                        fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Bold, color = c.text, maxLines = 1
+                                    )
+                                }
+                                Spacer(Modifier.width(10.dp))
+                                AmountText(decFormat.format(item.total), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = c.text)
                             }
-                            Spacer(Modifier.height(7.dp))
+                            Spacer(Modifier.height(8.dp))
                             FillBar(item.percentage.toFloat(), color, height = 6.dp)
                         }
-                        Text(
-                            String.format(Locale.getDefault(), "%.1f%%", item.percentage * 100), Modifier.widthIn(min = 54.dp), fontSize = 14.sp, color = color, fontWeight = FontWeight.Bold,
-                            textAlign = TextAlign.End, maxLines = 1
-                        )
                     }
                 }
             }

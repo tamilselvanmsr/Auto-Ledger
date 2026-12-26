@@ -8,6 +8,9 @@ private val SENDER_CODE_MAP: List<Pair<String, String>> = listOf(
     // SBI family
     "SBICARD" to "SBI", "SBICRD"  to "SBI", "SBIPSG" to "SBI",
     "SBIMBI"  to "SBI", "SBIBNK"  to "SBI", "SBI"    to "SBI",
+    "SBYONO"  to "SBI", // YONO transfers, e.g. "AX-SBYONO-S"
+    "MYSBIC"  to "SBI", // SBI Card, e.g. "VD-MYSBIC-S"
+    "CBSSBI"  to "SBI", "ATMSBI"  to "SBI",
     // HDFC
     "HDFCBK"  to "HDFC", "HDFCSM"  to "HDFC", "HDFC"   to "HDFC",
     // ICICI
@@ -130,6 +133,9 @@ fun inferSmsBankCode(senderHeader: String?, smsBody: String, accountRef: String?
     return "Bank"
 }
 
+/** Whether [word] is one of the short bank codes used here, e.g. "SBI". */
+internal fun isBankCode(word: String): Boolean = SENDER_CODE_MAP.any { it.second.equals(word, ignoreCase = true) }
+
 /** Maps known sender code fragments to proper account-name display strings. */
 fun smsDisplayBankName(bankCode: String): String {
     return when (bankCode.uppercase()) {
@@ -213,17 +219,31 @@ fun smsBankMatchesAccount(bankCode: String, accountName: String): Boolean {
  *   - Genuine debit-card SWIPE alerts, by contrast, are the ones that reliably DO spell
  *     out "debit card" explicitly; a plain bank debit (UPI/NEFT/etc.) never mentions
  *     "card" in the first place.
- *  So: explicit "debit card" is the one case that must be pulled OUT of the default
- *  card→CREDIT assumption (otherwise it gets wrongly tracked as a revolving CREDIT_CARD
- *  with credit-limit fields that make no sense for it) — everything else that mentions
- *  "card" defaults to CREDIT.
+ *  So a debit card must be pulled OUT of the default card→CREDIT assumption (otherwise it
+ *  gets wrongly tracked as a revolving CREDIT_CARD with credit-limit fields that make no
+ *  sense for it); everything else that mentions "card" defaults to CREDIT. What gives a
+ *  debit card away: "debit card", HDFC's "SMS BLOCK DC 1234 to…", or cash withdrawn with
+ *  "<bank> Card" followed by the account's balance (a credit card reports a limit).
  */
 enum class SmsCardKind { CREDIT, DEBIT, NONE }
+
+private val BLOCK_DEBIT_CARD_REGEX = Regex("\\bblock\\s*dc\\b", RegexOption.IGNORE_CASE)
+private val BLOCK_CREDIT_CARD_REGEX = Regex("\\bblock\\s*cc\\b", RegexOption.IGNORE_CASE)
+private val BALANCE_REGEX = Regex("\\bbal(?:ance)?\\b", RegexOption.IGNORE_CASE)
+private val WITHDRAWAL_REGEX = Regex("\\bwithdr(?:awn|ew|awal)\\b", RegexOption.IGNORE_CASE)
+private val ATM_OR_CARD_REGEX = Regex("\\batm|\\bcard\\b", RegexOption.IGNORE_CASE)
+
+/** Cash taken out at an ATM. */
+internal fun isCashWithdrawal(smsBody: String): Boolean = WITHDRAWAL_REGEX.containsMatchIn(smsBody) && ATM_OR_CARD_REGEX.containsMatchIn(smsBody)
+
+/** Whether [smsBody] says outright that it's about a credit card, not only about a "card". */
+internal fun namesCreditCard(smsBody: String): Boolean = smsBody.contains("credit card", ignoreCase = true) || BLOCK_CREDIT_CARD_REGEX.containsMatchIn(smsBody)
 
 fun inferSmsCardKind(smsBody: String, senderHeader: String?): SmsCardKind {
     val body = smsBody.lowercase()
     return when {
-        body.contains("debit card") -> SmsCardKind.DEBIT
+        body.contains("debit card") || BLOCK_DEBIT_CARD_REGEX.containsMatchIn(body) -> SmsCardKind.DEBIT
+        !namesCreditCard(body) && body.contains("card") && isCashWithdrawal(body) && BALANCE_REGEX.containsMatchIn(body) -> SmsCardKind.DEBIT
         body.contains("credit card") || body.contains("card") ||
             Regex("\\bcc\\b").containsMatchIn(body) ||
             (senderHeader ?: "").uppercase().contains("CARD") -> SmsCardKind.CREDIT
