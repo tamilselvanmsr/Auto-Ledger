@@ -6,7 +6,6 @@ import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
 import com.example.data.CategoryResolver
 import com.example.utils.computeWalletBalanceTimeline
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -164,20 +163,6 @@ private class StyleSheetBuilder {
 }
 
 object ExcelExporter {
-
-    fun exportToExcelBytes(
-        transactions: List<TransactionEntry>,
-        accounts: List<Account>,
-        customCategories: List<CustomCategory>,
-        decimals: Int = 2,
-        indianFormat: Boolean = false,
-        upcoming: List<RecurringTransaction> = emptyList(),
-        upcomingDone: List<UpcomingDoneEntry> = emptyList()
-    ): ByteArray {
-        val output = ByteArrayOutputStream()
-        exportToExcel(output, transactions, accounts, customCategories, decimals, indianFormat, upcoming, upcomingDone)
-        return output.toByteArray()
-    }
 
     fun exportToExcel(
         output: OutputStream,

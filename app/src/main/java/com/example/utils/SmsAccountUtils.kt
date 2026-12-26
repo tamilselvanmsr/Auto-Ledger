@@ -2,8 +2,6 @@ package com.example.utils
 
 import com.example.data.Account
 
-private val SBI_REGEX = Regex("\\bsbi\\b", RegexOption.IGNORE_CASE)
-
 // Maps DLT sender code fragments → internal short code (longest-match first).
 // Format in sender: "XX-BANKCODE-S" → we strip non-alpha chars and look up BANKCODE.
 private val SENDER_CODE_MAP: List<Pair<String, String>> = listOf(

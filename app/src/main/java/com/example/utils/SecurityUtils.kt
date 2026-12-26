@@ -17,12 +17,6 @@ object SecurityUtils {
     private const val SALT_LENGTH = 16 // 16 bytes
     private const val IV_LENGTH = 16 // 16 bytes (AES block size)
 
-    data class EncryptedData(
-        val saltB64: String,
-        val ivB64: String,
-        val ciphertextB64: String
-    )
-
     // Derived AES encryption key from password and salt
     private fun deriveKey(password: String, salt: ByteArray): SecretKeySpec {
         val factory = SecretKeyFactory.getInstance(KEY_DERIVATION_ALGORITHM)

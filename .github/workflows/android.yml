@@ -24,17 +24,17 @@ jobs:
       - name: Install Android SDK packages
         run: $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Build with Gradle
-        run: ./gradlew assembleDebug --no-configuration-cache
+      - name: Build with Gradle     # ← the optimised build: smaller and smoother than a debug one
+        run: ./gradlew assembleRelease --no-configuration-cache
 
       - name: Rename APK to AutoLedger
-        run: mv app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/AutoLedger-debug.apk
+        run: mv app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/AutoLedger.apk
 
       - name: Upload APK            # ← uploaded before tests run; UT failure cannot block this
         uses: actions/upload-artifact@v6   # v6 → Node.js 24 native
         with:
-          name: AutoLedger-debug
-          path: app/build/outputs/apk/debug/AutoLedger-debug.apk
+          name: AutoLedger
+          path: app/build/outputs/apk/release/AutoLedger.apk
 
       - name: Fetch Robolectric Android runtime   # ← Robolectric's own download at test time fails on CI; it uses this copy instead
         continue-on-error: true
@@ -106,7 +106,7 @@ jobs:
       - name: Download APK
         uses: actions/download-artifact@v7
         with:
-          name: AutoLedger-debug
+          name: AutoLedger
           path: apk
 
       - name: Publish release
@@ -114,4 +114,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           git log -1 --format=%b | sed '/^Co-Authored-By:/Id' > notes.md
-          gh release create "$GITHUB_REF_NAME" apk/AutoLedger-debug.apk --verify-tag --latest --title "$(git log -1 --format=%s)" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" apk/AutoLedger.apk --verify-tag --latest --title "$(git log -1 --format=%s)" --notes-file notes.md

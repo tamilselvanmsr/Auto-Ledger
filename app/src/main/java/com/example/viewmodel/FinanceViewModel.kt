@@ -29,7 +29,6 @@ import com.example.utils.isAppBackupFile
 import com.example.utils.isCsvBackup
 import com.example.utils.smsBankMatchesAccount
 import com.example.utils.smsDisplayBankName
-import com.example.utils.SmsCardKind
 import com.example.utils.inferSmsCardKind
 import com.example.utils.accountTypeAndLabelFor
 import com.example.utils.BillAutomation
@@ -289,16 +288,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     fun setCarryOverPreviousAmount(value: Boolean) {
         _carryOverPreviousAmount.value = value
         prefs.edit().putBoolean("carry_over_previous_amount", value).apply()
-    }
-
-    fun setShowTotal(value: Boolean) {
-        _showTotal.value = value
-        prefs.edit().putBoolean("show_total", value).apply()
-    }
-
-    fun setConsolidateAccounts(value: Boolean) {
-        _consolidateAccounts.value = value
-        prefs.edit().putBoolean("consolidate_accounts", value).apply()
     }
 
     // ── Account amount decimal places (Accounts tab + visibility list) — 0/1/2 ────
@@ -590,10 +579,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // ── Parser section visibility (developer unlock via security icon taps) ────
     private val _parserKeyRulesVisible = MutableStateFlow(prefs.getBoolean("parser_key_rules_visible", false))
     val parserKeyRulesVisible: StateFlow<Boolean> = _parserKeyRulesVisible.asStateFlow()
-    fun setParserKeyRulesVisible(v: Boolean) {
-        _parserKeyRulesVisible.value = v
-        prefs.edit().putBoolean("parser_key_rules_visible", v).apply()
-    }
     private val _parserExclusionVisible = MutableStateFlow(prefs.getBoolean("parser_exclusion_visible", false))
     val parserExclusionVisible: StateFlow<Boolean> = _parserExclusionVisible.asStateFlow()
     fun setParserExclusionVisible(v: Boolean) {
@@ -621,7 +606,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // Legacy single-filter kept for other modes (flow, account analysis)
     private val _analyticsCategoryFilter = MutableStateFlow<Set<String>>(emptySet())
     val analyticsCategoryFilter: StateFlow<Set<String>> = _analyticsCategoryFilter.asStateFlow()
-    fun setAnalyticsCategoryFilter(filter: Set<String>) { _analyticsCategoryFilter.value = filter }
 
     // ── Light / Dark theme preference ─────────────────────────────────────────
     // themeMode: "system" (follow device) | "light" | "dark" | "forest" | "sunset" | "ocean" | "lavender" | "rose" | "carbon"
@@ -1406,37 +1390,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
          return validatedNameLabel
      }
 
-    fun addRecurringTransaction(
-        title: String,
-        amount: Double,
-        category: String,
-        type: String,
-        frequency: String,
-        startDate: Long,
-        endDate: Long,
-        autoLog: Boolean,
-        note: String? = null
-    ) {
-        viewModelScope.launch {
-            if (title.isBlank() || amount <= 0.0) return@launch
-            val rec = RecurringTransaction(
-                title = title.trim(),
-                amount = amount,
-                category = category,
-                type = type,
-                frequency = frequency,
-                startDate = startDate,
-                endDate = endDate,
-                lastExecutedDate = 0L,
-                autoLog = autoLog,
-                note = note
-            )
-            repository.insertRecurringTransaction(rec)
-            _toastMessage.emit("Recurring transaction '$title' scheduled ($frequency)!")
-            checkAndLogRecurringTransactions()
-        }
-    }
-
     fun deleteRecurringTransaction(id: Int) {
         viewModelScope.launch {
             repository.deleteRecurringTransaction(id)
@@ -1643,22 +1596,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             initialValue = emptyList()
         )
 
-    // Filtered transactions for selected month
-    val monthlyTransactions: StateFlow<List<TransactionEntry>> = combine(
-        allTransactions,
-        selectedMonthYear
-    ) { txs, monthYear ->
-        val sdf = SimpleDateFormat("yyyy-MM", Locale.getDefault())
-        txs.filter { tx ->
-            val txMonthYear = sdf.format(Date(tx.timestamp))
-            txMonthYear == monthYear
-        }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = emptyList()
-    )
-
     // Budgets for selected month
     val monthlyBudgets: StateFlow<List<BudgetEntry>> = _selectedMonthYear
         .flatMapLatest { monthYear ->
@@ -1772,9 +1709,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         playDeleteSound()
     }
 
-    private val _backupString = MutableStateFlow<String?>(null)
-    val backupString: StateFlow<String?> = _backupString.asStateFlow()
-
     // ── Backup center state ────────────────────────────────────────────────────
     private val _backupFrequency = MutableStateFlow(prefs.getString("backup_frequency", "MANUAL") ?: "MANUAL")
     val backupFrequency: StateFlow<String> = _backupFrequency.asStateFlow()
@@ -1798,35 +1732,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
     // on startup if a trial or pass ran out while the app was closed.
     init {
         checkAndRevokeExpiredPro()
-    }
-
-    /**
-     * Checks whether an automatic backup is due (based on the saved frequency and last backup time)
-     * and silently runs one if so. Call this when the app comes to foreground.
-     *
-     * Schedule semantics:
-     *   DAILY   → triggers whenever the app is opened after ≥24 h since the last backup
-     *   WEEKLY  → triggers after ≥7 days
-     *   MONTHLY → triggers after ≥30 days
-     */
-    fun checkAndTriggerAutoBackup() {
-        val freq = _backupFrequency.value
-        if (freq == "MANUAL") return
-        val last = _lastBackupTime.value
-        val now = System.currentTimeMillis()
-        val intervalMs: Long = when (freq.uppercase()) {
-            "DAILY"   -> 24L * 60 * 60 * 1000
-            "WEEKLY"  -> 7L * 24 * 60 * 60 * 1000
-            "MONTHLY" -> 30L * 24 * 60 * 60 * 1000
-            else -> return
-        }
-        if (now - last >= intervalMs) {
-            executeBackupNow(mode = "Auto ($freq)") { success, _ ->
-                if (success) {
-                    viewModelScope.launch { _toastMessage.emit("Auto-backup complete ($freq)") }
-                }
-            }
-        }
     }
 
     fun setCustomBackupPath(path: String) {
@@ -1963,8 +1868,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                         out.write(content.toByteArray(Charsets.UTF_8))
                     } ?: throw Exception("Cannot write to backup file.")
                     val folderName = docFolder.name ?: "Cloud folder"
-                    val isCloud = customPath.contains("com.google.android.apps.docs") ||
-                        customPath.contains("onedrive") || customPath.contains("dropbox")
                     val dest = when {
                         customPath.contains("com.google.android.apps.docs") -> "Google Drive"
                         customPath.contains("onedrive") || customPath.contains("microsoft") -> "OneDrive"
@@ -2375,22 +2278,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     // Excel / PDF export. Upcoming items come from the flow the top bar's Upcoming badge keeps collected.
     // Heavy rendering and byte generation run on Dispatchers.IO.
-    suspend fun getExcelData(): ByteArray = withContext(Dispatchers.IO) {
-        ExcelExporter.exportToExcelBytes(
-            allTransactions.value, allAccounts.value, allCustomCategories.value,
-            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
-            upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
-        )
-    }
-
-    suspend fun getPdfData(): ByteArray = withContext(Dispatchers.IO) {
-        PdfExporter.exportToPdfBytes(
-            allTransactions.value, allAccounts.value, allCustomCategories.value,
-            decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
-            upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
-        )
-    }
-
     suspend fun writeExcelToUri(context: android.content.Context, uri: android.net.Uri) = withContext(Dispatchers.IO) {
         val output = context.contentResolver.openOutputStream(uri)
             ?: throw java.io.IOException("Could not open Excel destination")
@@ -2412,30 +2299,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 decimals = accountAmountDecimals.value, indianFormat = useIndianNumberFormat.value,
                 upcoming = allRecurringTransactions.value, upcomingDone = _upcomingDoneHistory.value
             )
-        }
-    }
-
-    // Cloud Synchronization Simulation (Simulates encrypted backup to cloud storage)
-    private val _isSyncing = MutableStateFlow(false)
-    val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
-
-    private val _lastSyncedStr = MutableStateFlow("Never")
-    val lastSyncedStr: StateFlow<String> = _lastSyncedStr.asStateFlow()
-
-    fun triggerCloudSync(emailStr: String) {
-        if (emailStr.isEmpty() || !emailStr.contains("@")) {
-            viewModelScope.launch {
-                _toastMessage.emit("Please enter a valid account email")
-            }
-            return
-        }
-        viewModelScope.launch {
-            _isSyncing.value = true
-            // Simulate cryptographic verification, sync connection, payload creation
-            kotlinx.coroutines.delay(2000)
-            _isSyncing.value = false
-            _lastSyncedStr.value = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-            _toastMessage.emit("Cloud Sync successful for $emailStr!")
         }
     }
 
@@ -3128,10 +2991,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
                 }
             )
         }
-    }
-
-    fun simulateSmsReceived(smsBody: String, sender: String) {
-        analyzePastedSms(smsBody, sender, forcedKeys = listOf("txn"), customPatterns = emptyList())
     }
 
     /**
@@ -3902,111 +3761,6 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // Cryptographic Secure Local Backup (legacy — retained for reference)
-    fun createSecureBackup(password: String): String? {
-        if (password.length < 4) {
-            viewModelScope.launch { _toastMessage.emit("Password must be at least 4 characters") }
-            return null
-        }
-        try {
-            val backupJson = JSONObject()
-            
-            // Array of transactions
-            val txArray = JSONArray()
-            for (tx in allTransactions.value) {
-                val txObj = JSONObject().apply {
-                    put("title", tx.title)
-                    put("amount", tx.amount)
-                    put("category", tx.category)
-                    put("timestamp", tx.timestamp)
-                    put("type", tx.type)
-                    put("smsSender", tx.smsSender ?: JSONObject.NULL)
-                    put("smsBody", tx.smsBody ?: JSONObject.NULL)
-                    put("note", tx.note ?: JSONObject.NULL)
-                }
-                txArray.put(txObj)
-            }
-            backupJson.put("transactions", txArray)
-
-            // Array of budgets (fetch all from db synchronously or using a combined state)
-            // For simple offline restore, we can backup active monthly budgets
-            val budgetArray = JSONArray()
-            for (b in monthlyBudgets.value) {
-                val bObj = JSONObject().apply {
-                    put("category", b.category)
-                    put("amountLimit", b.amountLimit)
-                    put("monthYear", b.monthYear)
-                }
-                budgetArray.put(bObj)
-            }
-            backupJson.put("budgets", budgetArray)
-
-            val plainJsonStr = backupJson.toString()
-            val encrypted = SecurityUtils.encrypt(plainJsonStr, password)
-            _backupString.value = encrypted
-            viewModelScope.launch { _toastMessage.emit("Secure encrypted backup metadata generated!") }
-            return encrypted
-        } catch (e: Exception) {
-            Log.e(TAG, "Backup failed: ${e.message}", e)
-            viewModelScope.launch { _toastMessage.emit("Backup failed: ${e.message}") }
-        }
-        return null
-    }
-
-    fun restoreFromSecureBackup(encryptedB64: String, password: String): Boolean {
-        if (encryptedB64.isEmpty() || password.isEmpty()) {
-            viewModelScope.launch { _toastMessage.emit("Please enter both backup string and passphrase") }
-            return false
-        }
-        return try {
-            val decryptedPlainStr = SecurityUtils.decrypt(encryptedB64, password)
-            val backupJson = JSONObject(decryptedPlainStr)
-            
-            val txArray = backupJson.optJSONArray("transactions") ?: JSONArray()
-            val budgetArray = backupJson.optJSONArray("budgets") ?: JSONArray()
-
-            viewModelScope.launch {
-                DemoData.clearIfActive(getApplication(), db.financeDao())   // restored data replaces the samples
-                // Clear existing
-                repository.clearTransactions()
-                repository.clearBudgets()
-
-                // Restore Transactions
-                for (i in 0 until txArray.length()) {
-                    val item = txArray.getJSONObject(i)
-                    val tx = TransactionEntry(
-                        title = item.getString("title"),
-                        amount = item.getDouble("amount"),
-                        category = item.getString("category"),
-                        timestamp = item.getLong("timestamp"),
-                        type = item.optString("type", "EXPENSE"),
-                        smsSender = if (item.isNull("smsSender")) null else item.getString("smsSender"),
-                        smsBody = if (item.isNull("smsBody")) null else item.getString("smsBody"),
-                        note = if (item.isNull("note")) null else item.getString("note")
-                    )
-                    repository.insertTransaction(tx)
-                }
-
-                // Restore Budgets
-                for (i in 0 until budgetArray.length()) {
-                    val item = budgetArray.getJSONObject(i)
-                    val b = BudgetEntry(
-                        category = item.getString("category"),
-                        amountLimit = item.getDouble("amountLimit"),
-                        monthYear = item.getString("monthYear")
-                    )
-                    repository.insertBudget(b)
-                }
-
-                _toastMessage.emit("Cryptography restored: ${txArray.length()} transactions & ${budgetArray.length()} budgets successfully!")
-            }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Decryption/Restore failed due to incorrect password or corrupted checksums", e)
-            viewModelScope.launch { _toastMessage.emit("Error: Decryption failed. Please check passphrase.") }
-            false
-        }
-    }
 }
 
 enum class DisplayMode {

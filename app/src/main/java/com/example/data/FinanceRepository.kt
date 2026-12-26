@@ -121,10 +121,6 @@ class FinanceRepository(private val financeDao: FinanceDao) {
         financeDao.deleteCustomCategoryById(id)
     }
 
-    suspend fun clearCustomCategories() {
-        financeDao.clearAllCustomCategories()
-    }
-
     // Recurring Transactions
     val allRecurringTransactions: Flow<List<RecurringTransaction>> = financeDao.getAllRecurringTransactions()
 
@@ -142,10 +138,6 @@ class FinanceRepository(private val financeDao: FinanceDao) {
 
     suspend fun deleteRecurringTransaction(id: Int) {
         financeDao.deleteRecurringTransactionById(id)
-    }
-
-    suspend fun clearRecurringTransactions() {
-        financeDao.clearAllRecurringTransactions()
     }
 
     // Accounts

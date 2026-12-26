@@ -3,7 +3,6 @@ package com.example
 import android.Manifest
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
@@ -26,7 +25,9 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -57,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusChanged
@@ -67,6 +69,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
@@ -75,12 +79,12 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
@@ -107,7 +111,6 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -122,6 +125,7 @@ import com.example.utils.UpcomingDoneEntry
 import com.example.utils.UpcomingReminders
 import com.example.utils.UpcomingSchedule
 import com.example.utils.budgetPace
+import com.example.ui.*
 import com.example.ui.theme.MyApplicationTheme
 import com.example.ui.theme.LocalAppColors
 import com.example.ui.theme.AppColors
@@ -144,7 +148,6 @@ import java.text.DecimalFormat
 import android.text.format.DateFormat as SystemDateFormat
 import java.text.SimpleDateFormat
 import java.util.*
-import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -390,6 +393,20 @@ fun AmountText(
         overflow = overflow,
         textAlign = textAlign
     )
+}
+
+/** An [AmountText] that counts to [amount] when it changes. [format] turns the number into its text. */
+@Composable
+fun CountUpAmount(
+    amount: Double,
+    format: (Double) -> String,
+    modifier: Modifier = Modifier,
+    color: Color = Color.Unspecified,
+    fontSize: TextUnit = TextUnit.Unspecified,
+    fontWeight: FontWeight? = null
+) {
+    val shown by rememberCountUp(amount)
+    AmountText(format(shown), modifier, color, fontSize, fontWeight, maxLines = 1)
 }
 
 /**
@@ -731,7 +748,7 @@ private fun AppLockGate(viewModel: FinanceViewModel, content: @Composable () -> 
             try { context.packageManager.hasSystemFeature(PackageManager.FEATURE_FACE) } catch (_: Exception) { false }
         }
         val lockIcon = if (hasFaceUnlockUi) Icons.Default.Face else Icons.Default.Fingerprint
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             Column(
                 modifier = Modifier.fillMaxSize().padding(32.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -792,7 +809,7 @@ private fun FirstRunConsentDialog(onAgree: () -> Unit) {
         )
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -883,7 +900,8 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     val proExpiresAt by viewModel.proExpiresAt.collectAsStateWithLifecycle()
     val proPlan by viewModel.proPlan.collectAsStateWithLifecycle()
-    var currentTab by remember { mutableStateOf(AppTab.DASHBOARD) }
+    val pagerState = rememberPagerState(pageCount = { AppTab.entries.size })
+    var currentTab by remember { mutableStateOf(AppTab.entries[pagerState.currentPage]) }
     var showFirstRunConsent by remember { mutableStateOf(false) }
     var triggerAutoSmsPermissionRequest by remember { mutableStateOf(false) }
     var highlightBudgetCategory by remember { mutableStateOf<String?>(null) }
@@ -897,12 +915,6 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             viewModel.startTourIfPending()
         }
     }
-    // Gesture drawing: disabled by default; double-tap title to toggle.
-    // Gesture drawing is disabled; title taps control Pro features
-    val gestureEnabled = false
-    var titleTapCount by remember { mutableStateOf(0) }
-    val titleTapScope = rememberCoroutineScope()
-    var titleTapJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val dashboardListState = rememberLazyListState()
     // Persistent list states for all tabs — created here so they survive tab switches
     val analyticsListState  = rememberLazyListState()
@@ -916,9 +928,38 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     val tourStep = tourStepIndex?.let { TourStep.entries.getOrNull(it) }
     val tourDensity = LocalDensity.current
     var tourWasRunning by remember { mutableStateOf(false) }
-    // Set right before the tour moves to another tab, so the pager slides there (see the pager's
-    // currentTab effect) instead of jumping like a bottom-bar tap.
+    // Set right before the tour moves to another tab, so the pager slides there more slowly.
     var slideToNextTab by remember { mutableStateOf(false) }
+    // The page the pager is sliding to because the tab changed, or -1. While the user swipes instead,
+    // the bottom bar follows the pager, and the tab changes once the page has settled.
+    var slidingToPage by remember { mutableIntStateOf(-1) }
+    val highlightedTab by remember { derivedStateOf { if (slidingToPage < 0) AppTab.entries[pagerState.currentPage] else currentTab } }
+    LaunchedEffect(currentTab) {
+        val page = currentTab.ordinal
+        val tourSlide = slideToNextTab
+        slideToNextTab = false
+        if (pagerState.currentPage == page && pagerState.currentPageOffsetFraction == 0f) {
+            slidingToPage = -1
+            return@LaunchedEffect
+        }
+        slidingToPage = page
+        try {
+            // The tour slides slowly, so each of its moves is easy to follow.
+            pagerState.animateScrollToPage(page, animationSpec = tween(if (tourSlide) 550 else 320, easing = FastOutSlowInEasing))
+        } finally {
+            // Finished, or the user took over by swiping; another tab's slide sets its own page.
+            if (currentTab.ordinal == page) slidingToPage = -1
+        }
+    }
+    LaunchedEffect(pagerState) {
+        snapshotFlow { if (pagerState.isScrollInProgress) null else pagerState.settledPage }
+            .collect { page -> if (page != null && slidingToPage < 0) currentTab = AppTab.entries[page] }
+    }
+    // Tour tips show only once their screen has settled (not while the pager is moving).
+    LaunchedEffect(pagerState) {
+        snapshotFlow { if (pagerState.isScrollInProgress) null else pagerState.settledPage }
+            .collect { viewModel.setTourSettledPage(it) }
+    }
     // Waits (up to 3 seconds) for [tab]'s screen to settle after sliding in, before scrolling it.
     suspend fun awaitTourScreen(tab: AppTab) {
         kotlinx.coroutines.withTimeoutOrNull(3_000) { viewModel.tourSettledPage.first { it == tab.ordinal } }
@@ -958,7 +999,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         }
     }
     // The add button hides while the Records list is scrolled somewhere in the middle (so it
-    // doesn't cover rows) and fades back in once the list has rested there for 5 seconds.
+    // doesn't cover rows) and pops back in once the list has rested there for 5 seconds.
     var fabRested by remember { mutableStateOf(true) }
     LaunchedEffect(dashboardListState) {
         snapshotFlow { dashboardListState.isScrollInProgress }.collectLatest { scrolling ->
@@ -970,12 +1011,12 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
             }
         }
     }
-    val fabAlpha by animateFloatAsState(
-        targetValue = if (currentTab == AppTab.DASHBOARD && !fabRested &&
-            dashboardListState.canScrollBackward && dashboardListState.canScrollForward) 0f else 1f,
-        animationSpec = tween(durationMillis = 250),
-        label = "FabAlpha"
-    )
+    val showFab by remember {
+        derivedStateOf {
+            highlightedTab == AppTab.DASHBOARD &&
+                (fabRested || !dashboardListState.canScrollBackward || !dashboardListState.canScrollForward)
+        }
+    }
 
     // Bottom Sheet & Dialog control states
     var showAddDialog by remember { mutableStateOf(false) }
@@ -1077,10 +1118,6 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Theme-aware palette constants (switch with dark/light mode)
-    val darkBg = c.bg
-    val cardSurface = c.surface
-
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -1165,6 +1202,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                                 // Vivid orange with a white number, like the bell's red badge but in a
                                 // "due soon" colour of its own, so the two counts aren't confused.
                                 if (upcomingDueSoonCount > 0) Badge(
+                                    modifier = Modifier.offset(x = (-9).dp, y = 9.dp),
                                     containerColor = Color(0xFFFF6D00),
                                     contentColor = Color.White
                                 ) {
@@ -1189,6 +1227,7 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                         BadgedBox(
                             badge = {
                                 if (unreadCount > 0) Badge(
+                                    modifier = Modifier.offset(x = (-9).dp, y = 9.dp),
                                     containerColor = Color(0xFFE53935),
                                     contentColor = Color.White
                                 ) {
@@ -1461,164 +1500,43 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                 } // end Column
             } // end Surface
         },
-        bottomBar = {
-            Column {
-                HorizontalDivider(color = c.border, thickness = 1.dp)
-                NavigationBar(
-                    containerColor = c.effectiveBg,
-                    tonalElevation = 0.dp,
-                    windowInsets = WindowInsets.navigationBars,
-                    modifier = Modifier.height(68.dp + with(androidx.compose.ui.platform.LocalDensity.current) {
-                        WindowInsets.navigationBars.getBottom(this).toDp()
-                    })
-                ) {
-                    AppTab.values().forEach { tab ->
-                        NavigationBarItem(
-                            selected = currentTab == tab,
-                            onClick = { currentTab = tab },
-                            label = { Text(tab.label, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            icon = {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label
-                                )
-                            },
-                            modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}"),
-                            colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = c.accent,
-                                selectedTextColor = c.accent,
-                                unselectedIconColor = c.textSecondary,
-                                unselectedTextColor = c.textSecondary,
-                                indicatorColor = c.accentDim
-                            )
-                        )
-                    }
-                }
-            }
-        },
+        bottomBar = { AppBottomBar(selected = highlightedTab, onSelect = { currentTab = it }) },
         floatingActionButton = {
-            if (currentTab == AppTab.DASHBOARD) {
-                BoxWithConstraints {
-                    val fabSize = if (maxWidth < 360.dp) 48.dp else 56.dp
-                    val iconSize = if (maxWidth < 360.dp) 22.dp else 28.dp
-                    FloatingActionButton(
-                        onClick = { showAddDialog = true },
-                        containerColor = c.accent,
-                        contentColor = c.bg,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier
-                            .size(fabSize)
-                            .testTag("add_transaction_fab")
-                            .padding(bottom = 0.dp)
-                            .alpha(fabAlpha)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Add,
-                            contentDescription = "Add Transaction",
-                            modifier = Modifier.size(iconSize)
-                        )
-                    }
+            AnimatedVisibility(
+                visible = showFab,
+                enter = scaleIn(spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(120)),
+                exit = scaleOut(tween(160)) + fadeOut(tween(160))
+            ) {
+                val fabSource = remember { MutableInteractionSource() }
+                FloatingActionButton(
+                    onClick = { showAddDialog = true },
+                    containerColor = c.accent,
+                    contentColor = c.bg,
+                    shape = RoundedCornerShape(18.dp),
+                    interactionSource = fabSource,
+                    modifier = Modifier
+                        .pressScale(fabSource, 0.88f)
+                        .size(58.dp)
+                        .testTag("add_transaction_fab")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Add Transaction", modifier = Modifier.size(28.dp))
                 }
             }
         }
     ) { innerPadding ->
-        val appTabValues = AppTab.values()
-        val pagerState = rememberPagerState(pageCount = { appTabValues.size })
-        // Gesture state — lives here so the pointerInput is on the PARENT Box,
-        // never on a sibling composable placed on top (which would intercept all touches).
-        var gestureStroke by remember { mutableStateOf<List<androidx.compose.ui.geometry.Offset>>(emptyList()) }
-        var gestureLabel by remember { mutableStateOf<String?>(null) }
-        var showGestureRestoreConfirm by remember { mutableStateOf(false) }
-        val gestureScope = rememberCoroutineScope()
-        val availableBackupsForGesture by viewModel.availableBackups.collectAsStateWithLifecycle()
-
-        LaunchedEffect(currentTab) {
-            val idx = appTabValues.indexOf(currentTab)
-            val slide = slideToNextTab
-            slideToNextTab = false
-            if (pagerState.currentPage != idx) {
-                // The tour slides from screen to screen so each move is easy to follow; bottom-bar
-                // taps still switch at once.
-                if (slide) {
-                    pagerState.animateScrollToPage(idx, animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing))
-                } else {
-                    pagerState.scrollToPage(idx)
-                }
-            }
-        }
-        LaunchedEffect(pagerState.settledPage) {
-            val tab = appTabValues[pagerState.settledPage]
-            if (tab != currentTab) currentTab = tab
-        }
-        // Tour tips show only once their screen has settled (not while the pager is moving).
-        LaunchedEffect(pagerState) {
-            snapshotFlow { if (pagerState.isScrollInProgress) null else pagerState.settledPage }
-                .collect { viewModel.setTourSettledPage(it) }
-        }
-
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .background(c.effectiveBg)
-                // ── Passive gesture observer on the PARENT Box ──────────────
-                // PointerEventPass.Final = we see events AFTER the pager processes them.
-                // We never call consume() so scrolling/tapping/swipe navigation are unaffected.
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown(requireUnconsumed = false)
-                        val pts = mutableListOf(down.position)
-                        gestureStroke = listOf(down.position)
-                        do {
-                            val event = awaitPointerEvent(PointerEventPass.Final)
-                            event.changes.firstOrNull { it.id == down.id }?.let {
-                                pts.add(it.position)
-                                if (pts.size % 4 == 0) gestureStroke = pts.toList()
-                            }
-                        } while (event.changes.any { it.pressed })
-                        gestureStroke = pts.toList()
-
-                        val gesture = if (gestureEnabled) detectDrawnGesture(pts) else null
-                        if (gesture != null) {
-                            gestureLabel = when (gesture) {
-                                "SCAN"    -> "✦ Scanning Inbox…"
-                                "BACKUP"  -> "✦ Backing Up…"
-                                "RESTORE" -> "✦ Restore Latest Backup?"
-                                else      -> null
-                            }
-                            gestureScope.launch {
-                                kotlinx.coroutines.delay(150)
-                                when (gesture) {
-                                    "SCAN"    -> {
-                                        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED
-                                        if (hasPerm) viewModel.scanDeviceSmsInbox(context, smsScanMonthsBack)
-                                    }
-                                    "BACKUP"  -> viewModel.executeBackupNow("Gesture") { _, _ -> }
-                                    "RESTORE" -> {
-                                        viewModel.refreshAvailableBackups()
-                                        showGestureRestoreConfirm = true
-                                    }
-                                }
-                                kotlinx.coroutines.delay(1500)
-                                gestureLabel = null
-                                gestureStroke = emptyList()
-                            }
-                        } else {
-                            gestureScope.launch {
-                                kotlinx.coroutines.delay(250)
-                                gestureStroke = emptyList()
-                            }
-                        }
-                    }
-                }
         ) {
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier.fillMaxSize(),
                 beyondViewportPageCount = 1,
-                key = { appTabValues[it].name }
+                key = { AppTab.entries[it].name }
             ) { page ->
-                when (appTabValues[page]) {
+                when (AppTab.entries[page]) {
                     AppTab.DASHBOARD -> DashboardScreen(viewModel, dashboardListState)
                     AppTab.BUDGETS   -> BudgetsScreen(
                         viewModel, budgetsListState,
@@ -1635,70 +1553,8 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
                 }
             }
 
-            // Stroke trail — only visible when gesture mode is enabled
-            val strokeSnap = if (gestureEnabled) gestureStroke else emptyList()
-            if (strokeSnap.size > 1) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val path = Path()
-                    path.moveTo(strokeSnap.first().x, strokeSnap.first().y)
-                    strokeSnap.drop(1).forEach { path.lineTo(it.x, it.y) }
-                    drawPath(path, color = c.accent.copy(alpha = 0.6f),
-                        style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round))
-                }
-            }
-
-            // Gesture action badge
-            gestureLabel?.let { lbl ->
-                Surface(
-                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 32.dp),
-                    color = c.accent.copy(alpha = 0.92f),
-                    shape = RoundedCornerShape(20.dp),
-                    shadowElevation = 12.dp
-                ) {
-                    Text(lbl, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp))
-                }
-            }
         }
 
-        // Gesture-triggered restore: show the latest backup with a confirm prompt
-        if (showGestureRestoreConfirm) {
-            val latestBackup = availableBackupsForGesture.firstOrNull()
-            AlertDialog(
-                onDismissRequest = { showGestureRestoreConfirm = false },
-                modifier = Modifier.dialogOutline(c),
-                containerColor = c.dialogBg,
-                title = { Text("Restore Latest Backup", fontWeight = FontWeight.Bold, color = c.text) },
-                text = {
-                    if (latestBackup == null) {
-                        Text("No backups found.", color = c.textSecondary)
-                    } else {
-                        val sizeStr = when {
-                            latestBackup.sizeBytes >= 1_000_000 -> "${String.format("%.1f", latestBackup.sizeBytes / 1_000_000.0)} MB"
-                            latestBackup.sizeBytes >= 1_000     -> "${String.format("%.1f", latestBackup.sizeBytes / 1_000.0)} KB"
-                            else                                -> "${latestBackup.sizeBytes} B"
-                        }
-                        Text("Restore \"${latestBackup.name}\" ($sizeStr)?\n\nThis will merge backup data into your current records.",
-                            color = c.text.copy(alpha = 0.8f), fontSize = 13.sp)
-                    }
-                },
-                confirmButton = {
-                    if (latestBackup != null) {
-                        Button(
-                            onClick = {
-                                viewModel.executeRestore(latestBackup, false) { _, _ -> }
-                                showGestureRestoreConfirm = false
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = c.bg)
-                        ) { Text("Restore", fontWeight = FontWeight.Bold) }
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showGestureRestoreConfirm = false }) { Text("Cancel", color = c.text) }
-                }
-            )
-        }
     }
 
     // Modal Dialog: Manual Add Transaction
@@ -2043,6 +1899,52 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
 
 }
 
+/** The tabs at the bottom, with a highlight that glides to the selected one. */
+@Composable
+private fun AppBottomBar(selected: AppTab, onSelect: (AppTab) -> Unit) {
+    val c = LocalAppColors.current
+    val place by animateFloatAsState(selected.ordinal.toFloat(), spring(dampingRatio = 0.75f, stiffness = 320f), label = "TabPlace")
+    Column(Modifier.fillMaxWidth().background(c.effectiveBg)) {
+        HorizontalDivider(color = c.divider, thickness = 1.dp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.navigationBars)
+                .height(66.dp)
+                .padding(horizontal = 4.dp)
+                .drawBehind {
+                    val slot = size.width / AppTab.entries.size
+                    val pill = Size(minOf(slot - 8.dp.toPx(), 60.dp.toPx()), 32.dp.toPx())
+                    drawRoundRect(c.accentDim, Offset(slot * place + (slot - pill.width) / 2, 7.dp.toPx()), pill, CornerRadius(pill.height / 2))
+                }
+        ) {
+            AppTab.entries.forEach { tab ->
+                val isSelected = tab == selected
+                val color by animateColorAsState(if (isSelected) c.accent else c.textSecondary, tween(200), label = "TabColor")
+                val source = remember { MutableInteractionSource() }
+                val iconScale by animateFloatAsState(
+                    if (isSelected) 1.1f else 1f, spring(dampingRatio = 0.4f, stiffness = Spring.StiffnessMediumLow), label = "TabIcon"
+                )
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .selectable(selected = isSelected, interactionSource = source, indication = null, role = Role.Tab) { onSelect(tab) }
+                        .testTag("nav_tab_${tab.name.lowercase()}")
+                        .pressScale(source, 0.9f),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(Modifier.padding(top = 7.dp).height(32.dp), contentAlignment = Alignment.Center) {
+                        Icon(tab.icon, contentDescription = null, tint = color, modifier = Modifier.size(23.dp).graphicsLayer { scaleX = iconScale; scaleY = iconScale })
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(tab.label, color = color, fontSize = 11.sp, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
 /** Fullscreen "payment successful" style overlay (green checkmark + success chime),
  * shown briefly right after a manual transaction is saved — mirrors the success screen
  * UPI apps show right after a payment completes. Auto-dismisses itself after a short delay. */
@@ -2099,6 +2001,32 @@ private fun TransactionSavedOverlay(onDone: () -> Unit) {
                     Text("Transaction Saved", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 20.sp)
                 }
             }
+        }
+    }
+}
+
+/** Money in or out over the period, in the Records headline card. */
+@Composable
+private fun FlowTile(
+    label: String,
+    amount: Double,
+    color: Color,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    format: (Double) -> String,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalAppColors.current
+    Row(
+        modifier.clip(TileShape).background(color.copy(alpha = if (c.isDark) 0.12f else 0.09f)).padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(Modifier.size(30.dp).clip(CircleShape).background(color.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = null, tint = color, modifier = Modifier.size(16.dp))
+        }
+        Spacer(Modifier.width(9.dp))
+        Column {
+            Text(label, fontSize = 11.sp, lineHeight = 14.sp, color = c.textSecondary)
+            CountUpAmount(amount, format, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = color)
         }
     }
 }
@@ -2318,7 +2246,6 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             }
         }
     }
-    val netBalance = totalIncome - totalExpense
     val totalWealth = visibleRecordsAccounts.sumOf { walletsBalances[it.name] ?: 0.0 }
 
     // Pro savings banner: remember must be outside LazyColumn (LazyListScope is not @Composable)
@@ -2328,6 +2255,8 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         txs.count { tx -> !tx.smsSender.isNullOrBlank() && sdfBanner.format(java.util.Date(tx.timestamp)) == thisMonthBanner
         }
     }
+    val accountsByName = remember(accounts) { accounts.associateBy { it.name } }
+    val timeFormat = remember(context) { SystemDateFormat.getTimeFormat(context) }
     val todayGroupingCalendar = Calendar.getInstance()
     val todayGroupingKey = todayGroupingCalendar.get(Calendar.YEAR) * 1000 +
         todayGroupingCalendar.get(Calendar.DAY_OF_YEAR)
@@ -2354,11 +2283,13 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         modifier = Modifier
             .fillMaxSize()
             .testTag("dashboard_scroll_column"),
-        contentPadding = if (c.isBorderless) PaddingValues(horizontal = 6.dp, vertical = 4.dp) else PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        contentPadding = PaddingValues(start = if (c.isBorderless) 6.dp else 12.dp, end = if (c.isBorderless) 6.dp else 12.dp, top = 4.dp, bottom = 88.dp)
     ) {
+        // The rows of a day touch each other (they draw one card together), so everything else brings its own gap.
+        fun spacedItem(key: String, content: @Composable () -> Unit) = item(key = key) { Box(Modifier.padding(bottom = 10.dp).animateItem()) { content() } }
+
         // Active Month/Period Navigation Selector Header
-        item {
+        spacedItem("period") {
             var showFilterMenu by remember { mutableStateOf(false) }
             // The tour opens this menu for its Delete records step, a moment after the previous tip
             // has gone (keeping it open while the tip shows, since taps on a tip count as outside
@@ -2387,38 +2318,13 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    color = c.cardBg,
-                    shape = RoundedCornerShape(24.dp),
-                    border = BorderStroke(1.dp, c.subtleBorder),
+                PeriodStepper(
+                    label = formatPeriodLabel(activeMode, anchorTime),
+                    position = anchorTime,
+                    onPrevious = { shiftPeriod(viewModel, activeMode, anchorTime, -1) },
+                    onNext = { shiftPeriod(viewModel, activeMode, anchorTime, 1) },
                     modifier = Modifier.weight(1f)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        IconButton(onClick = { shiftPeriod(viewModel, activeMode, anchorTime, -1) }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Default.ChevronLeft, contentDescription = "Previous Period", tint = c.accent, modifier = Modifier.size(20.dp))
-                        }
-                        Text(
-                            text = formatPeriodLabel(activeMode, anchorTime),
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp,
-                            color = c.text,
-                            modifier = Modifier.weight(1f),
-                            textAlign = TextAlign.Center,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        IconButton(onClick = { shiftPeriod(viewModel, activeMode, anchorTime, 1) }, modifier = Modifier.size(36.dp)) {
-                            Icon(Icons.Default.ChevronRight, contentDescription = "Next Period", tint = c.accent, modifier = Modifier.size(20.dp))
-                        }
-                    }
-                    TourTip(viewModel, TourStep.PERIOD)
-                }
+                ) { TourTip(viewModel, TourStep.PERIOD) }
 
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     // Search + Filter toggle — one button opens the combined panel
@@ -2575,25 +2481,14 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
         if (!isFilterPanelOpen) {
             // Net Balance Glow Card
-            item {
-                Surface(
-                    color = c.cardBg,
-                    shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
-                    border = if (c.isBorderless) null else BorderStroke(1.2.dp, c.accent.copy(alpha = 0.5f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("net_wealth_glowing_card")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
+            spacedItem("headline") {
+                Box(Modifier.fillMaxWidth().heroCard(c, c.accent).testTag("net_wealth_glowing_card")) {
+                    Column(modifier = Modifier.padding(horizontal = if (c.isBorderless) 6.dp else 18.dp, vertical = 16.dp)) {
                         Row(
-                            horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = if (selectedWallet == "All") "NET WALLET ASSETS" else "${selectedWallet.uppercase()}",
+                                text = if (selectedWallet == "All") "NET WALLET ASSETS" else selectedWallet.uppercase(),
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp,
                                 letterSpacing = 1.sp,
@@ -2633,93 +2528,24 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 containerColor = c.dialogBg
                             )
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        AmountText(
-                            text = if (showTotal) {
-                                decFormat.format(if (selectedWallet == "All") totalWealth else (walletsBalances[selectedWallet] ?: 0.0))
-                            } else {
-                                "₹ ••••"
-                            },
+                        CountUpAmount(
+                            amount = if (selectedWallet == "All") totalWealth else (walletsBalances[selectedWallet] ?: 0.0),
+                            format = { if (showTotal) decFormat.format(it) else "₹ ••••" },
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 32.sp,
-                            color = c.accent
+                            fontSize = 36.sp,
+                            color = c.text
                         )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(1.dp)
-                                .background(c.divider)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            // Monthly Income Tracker
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = c.income.copy(alpha = 0.15f),
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.ArrowUpward,
-                                            contentDescription = "Income Flow",
-                                            tint = c.income,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text("Inflow", fontSize = 11.sp, color = c.textSecondary)
-                                    AmountText(
-                                        decFormat.format(totalIncome),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = c.income
-                                    )
-                                }
-                            }
-
-                            // Monthly Expense Tracker
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End, modifier = Modifier.weight(1f)) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = c.expense.copy(alpha = 0.15f),
-                                    modifier = Modifier.size(36.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Default.ArrowDownward,
-                                            contentDescription = "Expense Outflow",
-                                            tint = c.expense,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column {
-                                    Text("Outflow", fontSize = 11.sp, color = c.textSecondary)
-                                    AmountText(
-                                        decFormat.format(totalExpense),
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = c.expense
-                                    )
-                                }
-                            }
+                        Spacer(Modifier.height(12.dp))
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FlowTile("Inflow", totalIncome, c.income, Icons.Default.ArrowUpward, { decFormat.format(it) }, Modifier.weight(1f))
+                            FlowTile("Outflow", totalExpense, c.expense, Icons.Default.ArrowDownward, { decFormat.format(it) }, Modifier.weight(1f))
                         }
                     }
                 }
             }
 
             // Horizontal Wallet microcards mimicking AutoLedger custom wallets selector
-            item {
+            spacedItem("wallets") {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -2768,8 +2594,10 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 walletsBalances[name] ?: 0.0
                             }
 
-                            val cardBorderColor = if (isSelected) c.accent else c.border
-                            val cardBg = if (isSelected) c.accentDim else if (c.isBorderless) c.surfaceVariant else c.cardBg
+                            val cardBorderColor by animateColorAsState(if (isSelected) c.accent else c.subtleBorder, tween(220), label = "WalletBorder")
+                            val cardBg by animateColorAsState(
+                                if (isSelected) c.accentDim else if (c.isBorderless) c.surfaceVariant else c.cardBg, tween(220), label = "WalletFill"
+                            )
                             val walletAccType = if (name == "All") "ALL" else accounts.find { it.name == name }?.type ?: ""
                             val walletTypeColor = when (walletAccType) {
                                 "CASH"        -> c.income
@@ -2779,13 +2607,12 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 else          -> c.accent
                             }
 
-                            Surface(
-                                shape = RoundedCornerShape(16.dp),
-                                color = cardBg,
-                                border = BorderStroke(1.2.dp, cardBorderColor),
-                                modifier = Modifier
-                                    .width(140.dp)
-                                    .clickable { viewModel.setSelectedWalletFilter(name) }
+                            Box(
+                                Modifier
+                                    .bouncyClickable(TileShape) { viewModel.setSelectedWalletFilter(name) }
+                                    .background(cardBg)
+                                    .border(1.dp, cardBorderColor, TileShape)
+                                    .width(132.dp)
                                     .testTag("wallet_selector_$name")
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
@@ -2828,7 +2655,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             // ── Pro savings banner (free users, when SMS transactions exist this month) ─
             // Shown while Pro isn't active (never bought, or expired); tapping it opens the Pro page.
             if (!isPaid && autoTrackedCount > 0) {
-                item {
+                spacedItem("proBanner") {
                     var showBannerProUpgrade by remember { mutableStateOf(false) }
                     if (showBannerProUpgrade) {
                         ProUpgradeDialog(
@@ -2864,7 +2691,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
         // ── Combined Search + Filter panel ──────────────────────────────────
         if (isFilterPanelOpen) {
-            item {
+            spacedItem("search") {
                 val accountsInUse = remember(monthTransactions, accounts, consolidateAccounts) {
                     val usedNames = monthTransactions.map { tx -> tx.getAccountName(consolidateAccounts) }.toSet()
                     accounts.map { if (consolidateAccounts) consolidateAccountName(it.name) else it.name }
@@ -3112,7 +2939,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
         // Active filter badge row (shown when panel is closed)
         if (hasActiveFilters && !isFilterPanelOpen) {
-            item {
+            spacedItem("filterChips") {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(horizontal = 2.dp)) {
                     items((filterTypes + filterCategories + filterAccounts).toList()) { key ->
                         val label = when {
@@ -3136,7 +2963,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
         // Chronological transaction lists grouped by Dates
         if (visibleTransactions.isEmpty()) {
-            item {
+            spacedItem("empty") {
                 Surface(
                     color = c.panelBg,
                     shape = RoundedCornerShape(20.dp),
@@ -3175,7 +3002,7 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
         } else {
             // Group transactions by date
             groupedTransactions.forEach { (dateStr, txList) ->
-                stickyHeader {
+                stickyHeader(key = "day_$dateStr") {
                     Column(modifier = Modifier.fillMaxWidth().background(c.effectiveBg)) {
                     Row(
                         modifier = Modifier
@@ -3217,276 +3044,22 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                     } // end Column
                 }
 
-                item {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        txList.forEachIndexed { txIdx, tx ->
-                            val resolvedCat = CategoryResolver.resolve(tx.category, customCats)
-                            val isAdjust = tx.category.equals("ADJUST", ignoreCase = true)
-                            val isBalanceSync = tx.type == "BALANCE_UPDATE"
-                            val isTransfer = tx.type == "TRANSFER"
-                            val transferColor = Color(0xFF3B82F6)
-                            val catColor = when {
-                                isBalanceSync -> c.textTertiary
-                                isTransfer -> transferColor
-                                else -> resolvedCat.color
-                            }
-                            val catIcon  = when {
-                                isBalanceSync -> Icons.Default.Autorenew
-                                isTransfer -> Icons.Default.SwapHoriz
-                                else -> resolvedCat.icon
-                            }
-                            val acctForRow = accounts.find { it.name == tx.getAccountName() }
-                            val acctIcon = walletIconFor(tx.getAccountName(), acctForRow?.type, acctForRow?.iconName)
-                            val acctType = acctForRow?.type ?: ""
-                            val acctColor = when (acctType) {
-                                "CASH"        -> c.income
-                                "BANK"        -> Color(0xFF3B82F6)
-                                "CREDIT_CARD" -> c.expense
-                                "DEBIT_CARD"  -> Color(0xFF0EA5E9)
-                                "WALLET"      -> Color(0xFFFF9800)
-                                else          -> c.textSecondary
-                            }
-                            val txFingerprint = "${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}"
-                            val isNewlyImported = recentlyImportedFingerprints.contains(txFingerprint)
-                            val recordUserNote = userNoteFrom(tx.note)
-                            val recordHasNote = recordUserNote.isNotBlank()
-                            Surface(
-                                shape = if (c.isBorderless) RoundedCornerShape(4.dp) else RoundedCornerShape(14.dp),
-                                color = c.cardBg,
-                                border = if (c.isBorderless) null else if (isNewlyImported) BorderStroke(2.dp, c.income) else BorderStroke(1.dp, c.divider),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                        .padding(vertical = if (c.isBorderless) 0.dp else 2.dp)
-                                    .clickable { selectedTxForEdit = tx }
-                                    .testTag("transaction_item_${tx.id}")
-                            ) {
-                            Column {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = if (c.isBorderless) 4.dp else 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = catColor.copy(alpha = 0.15f),
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = catIcon,
-                                            contentDescription = resolvedCat.displayName,
-                                            tint = catColor,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(12.dp))
-                                if (isTransfer) {
-                                    // Transfer: right side is a Column so title+amount sits above the full-width chip
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Text(
-                                                text = tx.title,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 14.sp,
-                                                color = c.text,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            AmountText(
-                                                text = "⇄ " + decFormat.format(tx.amount),
-                                                fontWeight = FontWeight.ExtraBold,
-                                                fontSize = 15.sp,
-                                                color = Color(0xFF3B82F6)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        val dest = tx.getTransferDestName()
-                                        val chipText = if (dest != null) "${tx.getAccountName()} → $dest" else tx.getAccountName()
-                                        val chipFontSizeState = remember(chipText) { mutableStateOf(9.sp) }
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            // Chip fills remaining space (fill=true), pushing time to the right
-                                            Surface(
-                                                color = acctColor.copy(alpha = 0.10f),
-                                                shape = RoundedCornerShape(20.dp),
-                                                modifier = Modifier.weight(1f, fill = true)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    WalletIconGlyph(iconKey = acctForRow?.iconName, fallback = acctIcon, tint = acctColor, size = 9.dp)
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text(
-                                                        text = chipText,
-                                                        fontSize = chipFontSizeState.value,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = acctColor,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Clip,
-                                                        softWrap = false,
-                                                        onTextLayout = { result ->
-                                                            if (result.hasVisualOverflow && chipFontSizeState.value.value > 5f) {
-                                                                chipFontSizeState.value = (chipFontSizeState.value.value * 0.85f).sp
-                                                            }
-                                                        }
-                                                    )
-                                                }
-                                            }
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                            // Time group: NO weight — non-weighted items are measured first,
-                                            // guaranteeing balance + time are always fully visible.
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                if (showRunningBalance) {
-                                                    val runBal = runningBalances[tx.id]
-                                                    if (runBal != null) {
-                                                        AmountText(text = decFormat.format(runBal), fontSize = 9.sp, fontWeight = FontWeight.Bold, color = c.textSecondary)
-                                                        Spacer(modifier = Modifier.width(4.dp))
-                                                    }
-                                                }
-                                                Text(
-                                                    text = SystemDateFormat.getTimeFormat(context).format(Date(tx.timestamp)),
-                                                    fontSize = 10.sp,
-                                                    color = c.textTertiary,
-                                                    maxLines = 1
-                                                )
-                                                if (isNewlyImported) {
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Surface(color = c.income.copy(alpha = 0.15f), shape = RoundedCornerShape(4.dp)) {
-                                                        Text("NEW", fontSize = 8.sp, fontWeight = FontWeight.ExtraBold, color = c.income, modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = tx.title,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
-                                            color = c.text,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Surface(
-                                                color = acctColor.copy(alpha = 0.10f),
-                                                shape = RoundedCornerShape(20.dp)
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                                ) {
-                                                    WalletIconGlyph(
-                                                        iconKey = acctForRow?.iconName,
-                                                        fallback = acctIcon,
-                                                        tint = acctColor,
-                                                        size = 9.dp
-                                                    )
-                                                    Text(
-                                                        text = tx.getAccountName(),
-                                                        fontSize = 9.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        color = acctColor,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        AmountText(
-                                            text = when (tx.type) {
-                                                "INCOME" -> "+" + decFormat.format(tx.amount)
-                                                "DUPLICATE" -> "DUP"
-                                                "BALANCE_UPDATE" -> {
-                                                    val a = tx.amount
-                                                    when {
-                                                        a >= 1_000_000 -> "\u20b9${String.format("%.1f", a / 1_000_000)}M"
-                                                        a >= 1_000 -> "\u20b9${String.format("%.1f", a / 1_000)}K"
-                                                        else -> "\u20b9${a.toInt()}"
-                                                    }
-                                                }
-                                                else -> "-" + decFormat.format(tx.amount)
-                                            },
-                                            fontWeight = FontWeight.ExtraBold,
-                                            fontSize = 15.sp,
-                                            color = when (tx.type) {
-                                                "INCOME" -> c.income
-                                                "DUPLICATE" -> c.textTertiary
-                                                "BALANCE_UPDATE" -> c.textTertiary
-                                                else -> c.expense
-                                            }
-                                        )
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.End
-                                        ) {
-                                            if (showRunningBalance) {
-                                                val runBal = runningBalances[tx.id]
-                                                if (runBal != null && tx.type != "DUPLICATE") {
-                                                    AmountText(
-                                                        text = decFormat.format(runBal),
-                                                        fontSize = 9.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = c.textSecondary
-                                                    )
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                }
-                                            }
-                                            Text(
-                                                text = SystemDateFormat.getTimeFormat(context).format(Date(tx.timestamp)),
-                                                fontSize = 10.sp,
-                                                color = c.textTertiary
-                                            )
-                                        }
-                                        if (isNewlyImported) {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Surface(
-                                                color = c.income.copy(alpha = 0.15f),
-                                                shape = RoundedCornerShape(4.dp)
-                                            ) {
-                                                Text(
-                                                    "NEW",
-                                                    fontSize = 8.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    color = c.income,
-                                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if (allRecordsNotesExpanded && recordHasNote) {
-                                HorizontalDivider(color = c.divider)
-                                Text(
-                                    recordUserNote,
-                                    fontSize = 11.sp,
-                                    color = c.text.copy(alpha = 0.85f),
-                                    fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
-                            } // end Column wrapping Row + note
-                            } // end Surface card
-                            if (c.isBorderless && txIdx < txList.size - 1) {
-                                HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
-                            }
-                        }
-                    }
+                itemsIndexed(txList, key = { _, tx -> tx.id }) { index, tx ->
+                    val isLast = index == txList.lastIndex
+                    RecordRow(
+                        tx = tx,
+                        account = accountsByName[tx.getAccountName()],
+                        customCats = customCats,
+                        decFormat = decFormat,
+                        timeFormat = timeFormat,
+                        runningBalance = if (showRunningBalance) runningBalances[tx.id] else null,
+                        isNew = "${tx.title}|${tx.amount}|${tx.type}|${tx.timestamp}" in recentlyImportedFingerprints,
+                        showNote = allRecordsNotesExpanded,
+                        isFirst = index == 0,
+                        isLast = isLast,
+                        onClick = { selectedTxForEdit = tx },
+                        modifier = Modifier.animateItem().padding(bottom = if (isLast) 8.dp else 0.dp)
+                    )
                 }
             }
         }
@@ -3731,6 +3304,129 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
     }
 }
 
+/**
+ * One record: its category icon, title and amount, with the account chip below and the time at the right
+ * end. The rows of a day form one card (see [cardSlice]); in flat style they are plain lines.
+ */
+@Composable
+private fun RecordRow(
+    tx: TransactionEntry,
+    account: Account?,
+    customCats: List<CustomCategory>,
+    decFormat: DecimalFormat,
+    timeFormat: java.text.DateFormat,
+    runningBalance: Double?,
+    isNew: Boolean,
+    showNote: Boolean,
+    isFirst: Boolean,
+    isLast: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val c = LocalAppColors.current
+    val transferColor = Color(0xFF3B82F6)
+    val category = CategoryResolver.resolve(tx.category, customCats)
+    val (icon, iconColor) = when (tx.type) {
+        "BALANCE_UPDATE" -> Icons.Default.Autorenew to c.textTertiary
+        "TRANSFER" -> Icons.Default.SwapHoriz to transferColor
+        else -> category.icon to category.color
+    }
+    val accountName = tx.getAccountName()
+    val accountColor = when (account?.type) {
+        "CASH" -> c.income
+        "BANK" -> transferColor
+        "CREDIT_CARD" -> c.expense
+        "DEBIT_CARD" -> Color(0xFF0EA5E9)
+        "WALLET" -> Color(0xFFFF9800)
+        else -> c.textSecondary
+    }
+    val (amountText, amountColor) = when (tx.type) {
+        "INCOME" -> "+" + decFormat.format(tx.amount) to c.income
+        "TRANSFER" -> "⇄ " + decFormat.format(tx.amount) to transferColor
+        "DUPLICATE" -> "DUP" to c.textTertiary
+        "BALANCE_UPDATE" -> when {
+            tx.amount >= 1_000_000 -> "₹${String.format("%.1f", tx.amount / 1_000_000)}M"
+            tx.amount >= 1_000 -> "₹${String.format("%.1f", tx.amount / 1_000)}K"
+            else -> "₹${tx.amount.toInt()}"
+        } to c.textTertiary
+        else -> "-" + decFormat.format(tx.amount) to c.expense
+    }
+    Column(
+        modifier
+            .fillMaxWidth()
+            .then(if (c.isBorderless) Modifier else Modifier.cardSlice(isFirst, isLast, c.cardBg, c.subtleBorder, c.divider))
+            .background(if (isNew) c.income.copy(alpha = 0.08f) else Color.Transparent)
+            .clickable(onClick = onClick)
+            .testTag("transaction_item_${tx.id}")
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = if (c.isBorderless) 6.dp else 12.dp, vertical = if (c.isBorderless) 7.dp else 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.size(44.dp).clip(TileShape).background(iconColor.copy(alpha = 0.15f)), contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = category.displayName, tint = iconColor, modifier = Modifier.size(23.dp))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            tx.title, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 19.sp, color = c.text,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isNew) Text(
+                            "NEW", fontSize = 8.sp, lineHeight = 10.sp, fontWeight = FontWeight.ExtraBold, color = c.income,
+                            modifier = Modifier.clip(CircleShape).background(c.income.copy(alpha = 0.18f)).padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    AmountText(amountText, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = amountColor, maxLines = 1)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f)) {
+                        Row(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(accountColor.copy(alpha = 0.12f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            WalletIconGlyph(account?.iconName, walletIconFor(accountName, account?.type, account?.iconName), accountColor, 11.dp)
+                            // A transfer names both accounts, so its text shrinks to fit rather than being cut.
+                            val destination = if (tx.type == "TRANSFER") tx.getTransferDestName() else null
+                            if (destination != null) {
+                                ShrinkingSingleLineText(
+                                    "$accountName → $destination", color = accountColor, initialFontSize = 11f, minFontSize = 6f, fontWeight = FontWeight.SemiBold
+                                )
+                            } else {
+                                Text(
+                                    accountName, fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.SemiBold, color = accountColor,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (runningBalance != null && tx.type != "DUPLICATE") {
+                        Spacer(Modifier.width(8.dp))
+                        AmountText(decFormat.format(runningBalance), fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.text, maxLines = 1)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(timeFormat.format(Date(tx.timestamp)), fontSize = 11.sp, lineHeight = 14.sp, color = c.textSecondary, maxLines = 1)
+                }
+            }
+        }
+        val note = userNoteFrom(tx.note)
+        AnimatedVisibility(visible = showNote && note.isNotBlank()) {
+            Text(
+                note, fontSize = 12.sp, lineHeight = 16.sp, color = c.textSecondary, fontStyle = androidx.compose.ui.text.font.FontStyle.Italic,
+                modifier = Modifier.padding(start = if (c.isBorderless) 62.dp else 68.dp, end = 12.dp, bottom = 10.dp)
+            )
+        }
+        if (c.isBorderless && !isLast) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 0.5.dp else 1.dp)
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SCREEN 2 — ANALYSIS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -3932,8 +3628,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
         modifier = Modifier
             .fillMaxSize()
             .testTag("analytics_scroll_column"),
-        contentPadding = if (c.isBorderless) PaddingValues(horizontal = 6.dp, vertical = 4.dp) else PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = if (c.isBorderless) 6.dp else 12.dp, end = if (c.isBorderless) 6.dp else 12.dp, top = 4.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3943,43 +3639,13 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = c.cardBg,
-                        shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, c.subtleBorder),
+                    PeriodStepper(
+                        label = formatAnalyticsPeriodLabel(rawMonthYear, timeFilter, anchorTime),
+                        position = analysisStart,
+                        onPrevious = { shiftAnalyticsPeriod(viewModel, rawMonthYear, timeFilter, -1, anchorTime) },
+                        onNext = { shiftAnalyticsPeriod(viewModel, rawMonthYear, timeFilter, 1, anchorTime) },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            IconButton(
-                                onClick = { shiftAnalyticsPeriod(viewModel, rawMonthYear, timeFilter, -1, anchorTime) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(Icons.Default.ChevronLeft, contentDescription = "Previous Period", tint = c.accent, modifier = Modifier.size(20.dp))
-                            }
-                            Text(
-                                text = formatAnalyticsPeriodLabel(rawMonthYear, timeFilter, anchorTime),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                color = c.text,
-                                modifier = Modifier.weight(1f),
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            IconButton(
-                                onClick = { shiftAnalyticsPeriod(viewModel, rawMonthYear, timeFilter, 1, anchorTime) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(Icons.Default.ChevronRight, contentDescription = "Next Period", tint = c.accent, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    }
+                    )
                     Box {
                         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
                         FilledTonalIconButton(
@@ -4020,7 +3686,6 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     // Category filter icon (overview + flow modes)
                     if (selectedMode == AnalyticsMode.EXPENSE_OVERVIEW || selectedMode == AnalyticsMode.INCOME_OVERVIEW ||
                         selectedMode == AnalyticsMode.EXPENSE_FLOW || selectedMode == AnalyticsMode.INCOME_FLOW) {
-                        val analyticsCatCtx = LocalContext.current
                         var showAnalyticsProUpgrade by remember { mutableStateOf(false) }
                         if (showAnalyticsProUpgrade) {
                             ProUpgradeDialog(
@@ -4134,8 +3799,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         onClick = { showModeMenu = !showModeMenu },
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
-                        border = BorderStroke(1.dp, if (showModeMenu) c.accent else c.divider),
-                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, if (showModeMenu) c.accent else c.subtleBorder),
+                        shape = TileShape,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
                     ) {
                         Row(
@@ -4144,9 +3809,10 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(selectedMode.label, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = c.text)
+                            val turn by animateFloatAsState(if (showModeMenu) 180f else 0f, tween(220), label = "ModeArrow")
                             Icon(
-                                imageVector = if (showModeMenu) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null, tint = c.accent, modifier = Modifier.size(18.dp)
+                                Icons.Default.ExpandMore, contentDescription = null, tint = c.accent,
+                                modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = turn }
                             )
                         }
                     }
@@ -4382,7 +4048,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
         ) {
             EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-            Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
                 Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                     Surface(shadowElevation = 6.dp, color = c.bg) {
                         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -4889,7 +4555,7 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
         ) {
             EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-            Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
                 Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                     Surface(shadowElevation = 6.dp, color = c.bg) {
                         Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -5124,6 +4790,9 @@ private data class AccountAnalyticsSummary(
     val color: Color
 )
 
+/** The category pie's radius, as a share of its box. */
+private const val PIE_RADIUS = 0.29f
+
 @Composable
 private fun AnalyticsOverviewSection(
     categoryTotals: List<DisplayCategorySpend>,
@@ -5142,11 +4811,16 @@ private fun AnalyticsOverviewSection(
     val c = LocalAppColors.current
     var activeSectorIndex by remember(categoryTotals, totalLabel) { mutableStateOf(-1) }
     val decFormat = remember(decimalPlaces, indianFormat) { amountDecimalFormat(decimalPlaces, indianFormat) }
+    // The pie sweeps open, then its labels fade in; the picked slice moves out of it.
+    val drawIn by rememberDrawIn(categoryTotals)
+    val pulledOut = categoryTotals.indices.map { index ->
+        animateFloatAsState(if (index == activeSectorIndex) 1f else 0f, spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow), label = "Slice")
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(
             color = c.cardBg,
-            shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(24.dp),
+            shape = if (c.isBorderless) RoundedCornerShape(0.dp) else CardShape,
             // A little brighter than the other cards' border, so the chart card stands out.
             border = if (c.isBorderless) null else BorderStroke(1.dp, c.borderStrong),
             modifier = Modifier.fillMaxWidth()
@@ -5171,7 +4845,7 @@ private fun AnalyticsOverviewSection(
                         // mirrors the classic finance-app pie chart style (label ring around
                         // the outside, tap a slice to see its amount) instead of the previous
                         // donut-ring + side-legend layout.
-                        val chartHeight = (maxWidth * 0.9f).coerceIn(240.dp, 320.dp)
+                        val chartHeight = (maxWidth * 0.86f).coerceIn(240.dp, 310.dp)
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -5189,7 +4863,7 @@ private fun AnalyticsOverviewSection(
                                             val dx = pos.x - size.width / 2f
                                             val dy = pos.y - size.height / 2f
                                             val dist = sqrt(dx * dx + dy * dy)
-                                            val pieRadiusPx = minOf(size.width, size.height) * 0.26f
+                                            val pieRadiusPx = minOf(size.width, size.height) * PIE_RADIUS
                                             if (dist > pieRadiusPx) return
                                             var angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                                             if (angle < 0f) angle += 360f
@@ -5220,7 +4894,7 @@ private fun AnalyticsOverviewSection(
                                             // consumed here, blocking vertical scroll / page swipes.
                                             val dx0 = down.position.x - size.width / 2f
                                             val dy0 = down.position.y - size.height / 2f
-                                            val pieRadiusPx0 = minOf(size.width, size.height) * 0.26f
+                                            val pieRadiusPx0 = minOf(size.width, size.height) * PIE_RADIUS
                                             if (sqrt(dx0 * dx0 + dy0 * dy0) > pieRadiusPx0) return@awaitEachGesture
                                             val startIdx = activeSectorIndex
                                             var totalDrag = 0f
@@ -5245,7 +4919,7 @@ private fun AnalyticsOverviewSection(
                                     }
                             ) {
                                 val sizeMin = minOf(size.width, size.height)
-                                val pieRadius = sizeMin * 0.26f
+                                val pieRadius = sizeMin * PIE_RADIUS
                                 val explodeOffset = sizeMin * 0.035f
                                 val leaderStart = pieRadius + sizeMin * 0.015f
                                 val halfWidth = size.width / 2f
@@ -5268,7 +4942,7 @@ private fun AnalyticsOverviewSection(
                                 run {
                                     var a = -90f
                                     categoryTotals.forEachIndexed { idx, item ->
-                                        val sweep = (item.percentage * 360f).toFloat()
+                                        val sweep = (item.percentage * 360f).toFloat() * drawIn
                                         sliceStartAngles[idx] = a
                                         sliceMidAngles[idx] = a + sweep / 2f
                                         a += sweep
@@ -5276,14 +4950,13 @@ private fun AnalyticsOverviewSection(
                                 }
 
                                 categoryTotals.forEachIndexed { idx, item ->
-                                    val sweep = (item.percentage * 360f).toFloat()
+                                    val sweep = (item.percentage * 360f).toFloat() * drawIn
                                     val midAngleRad = Math.toRadians(sliceMidAngles[idx].toDouble())
                                     val dirX = cos(midAngleRad).toFloat()
                                     val dirY = sin(midAngleRad).toFloat()
                                     val isExploded = activeSectorIndex == idx
-                                    val sliceCenter = if (isExploded)
-                                        Offset(center.x + dirX * explodeOffset, center.y + dirY * explodeOffset)
-                                    else center
+                                    val pull = explodeOffset * pulledOut[idx].value
+                                    val sliceCenter = Offset(center.x + dirX * pull, center.y + dirY * pull)
 
                                     drawArc(
                                         color = item.category.color,
@@ -5294,89 +4967,73 @@ private fun AnalyticsOverviewSection(
                                         topLeft = Offset(sliceCenter.x - pieRadius, sliceCenter.y - pieRadius),
                                         alpha = if (activeSectorIndex == -1 || isExploded) 1f else 0.55f
                                     )
+                                    // A thin line in the page color keeps neighbouring slices apart.
+                                    if (categoryTotals.size > 1) drawArc(
+                                        color = c.effectiveBg,
+                                        startAngle = sliceStartAngles[idx],
+                                        sweepAngle = sweep,
+                                        useCenter = true,
+                                        size = Size(pieRadius * 2, pieRadius * 2),
+                                        topLeft = Offset(sliceCenter.x - pieRadius, sliceCenter.y - pieRadius),
+                                        style = Stroke(1.dp.toPx())
+                                    )
                                 }
-                                // Bent leader-line labels — the pie slices themselves are ALWAYS
-                                // drawn in full above regardless of size; only the LABEL is
-                                // skipped, and only for a sliver under ~2% once there are already
-                                // 10+ categories competing for label space (with fewer than that
-                                // there's room to label every one, even tiny slivers). Each label
-                                // starts at its own natural position all the way around the
-                                // circle (top, sides, bottom) rather than being collapsed into two
-                                // flat columns; the angle is only nudged — and the connector only
-                                // bends — when it would otherwise overlap its neighbour. The left
-                                // and right halves are spread independently (each leaning into its
-                                // own ~170° of room) instead of one shared budget, so a crowded
-                                // side doesn't get squeezed just because the other side has few
-                                // labels.
-                                class LabelSlot(val idx: Int, val naturalAngle: Float, var angle: Float, val isRightHalf: Boolean)
-                                val eligible = categoryTotals.indices.filter { idx ->
-                                    categoryTotals.size < 10 || categoryTotals[idx].percentage >= 0.02
+                                val labelAlpha = ((drawIn - 0.75f) * 4f).coerceIn(0f, 1f)
+                                // Labels sit on an oval around the pie, joined to their slices by bent lines. Slices are
+                                // always drawn; only the label of a sliver (under 2%) is skipped, once 10 or more
+                                // categories compete for room. Each side's labels keep the order of their slices
+                                // and are pushed apart just enough that no two overlap.
+                                class LabelSlot(val idx: Int, val naturalAngle: Float, val isRightHalf: Boolean) {
+                                    var y = 0f
                                 }
-                                val effectiveRadius = minOf(labelRadiusX, labelRadiusY)
-                                val minAngGapDeg = Math.toDegrees((26.dp.toPx() / effectiveRadius).toDouble()).toFloat()
-                                // `eligible`/`sliceMidAngles` are already angle-sorted (slices are
-                                // laid out sequentially), so splitting preserves each half's order.
-                                val allSlots = eligible.map { idx ->
-                                    val natural = sliceMidAngles[idx]
-                                    LabelSlot(idx, natural, natural, cos(Math.toRadians(natural.toDouble())) >= 0.0)
-                                }
-                                // A slice bigger than ~15% always gets a straight label at its own
-                                // natural angle — it's unlikely to be crowded, and a big slice's
-                                // label bending away from it just looks wrong. Only the smaller
-                                // slices below that get nudged to avoid collisions, each staying
-                                // within its own natural left/right half (never crossing over).
-                                val straightSlots = allSlots.filter { categoryTotals[it.idx].percentage > 0.15 }
-                                val bendableSlots = allSlots.filterNot { categoryTotals[it.idx].percentage > 0.15 }
-                                val rightSlots = bendableSlots.filter { it.isRightHalf }
-                                val leftSlots = bendableSlots.filterNot { it.isRightHalf }
-                                // Forward pass from each half's first (most "top"/"bottom") entry,
-                                // then compress only if the whole half still doesn't fit — keeps
-                                // labels close to their own natural angle, only nudging/bending
-                                // as much as actually needed to clear a neighbour.
-                                fun spreadHalf(half: List<LabelSlot>, capSpanDeg: Float) {
-                                    if (half.size < 2) return
-                                    for (i in 1 until half.size) {
-                                        if (half[i].angle - half[i - 1].angle < minAngGapDeg) {
-                                            half[i].angle = half[i - 1].angle + minAngGapDeg
-                                        }
+                                val slots = categoryTotals.indices
+                                    .filter { idx -> categoryTotals.size < 10 || categoryTotals[idx].percentage >= 0.02 }
+                                    .map { idx ->
+                                        val natural = sliceMidAngles[idx]
+                                        LabelSlot(idx, natural, cos(Math.toRadians(natural.toDouble())) >= 0.0)
                                     }
-                                    val span = half.last().angle - half.first().angle
-                                    if (span > capSpanDeg) {
-                                        val scale = capSpanDeg / span
-                                        val base = half.first().angle
-                                        for (slot in half) slot.angle = base + (slot.angle - base) * scale
+                                listOf(slots.filter { it.isRightHalf }, slots.filterNot { it.isRightHalf }).forEach { side ->
+                                    val ordered = side.sortedBy { sin(Math.toRadians(it.naturalAngle.toDouble())) }
+                                    val top = center.y - labelRadiusY
+                                    val bottom = center.y + labelRadiusY
+                                    val gap = minOf(27.dp.toPx(), (bottom - top) / (ordered.size - 1).coerceAtLeast(1))
+                                    ordered.forEachIndexed { i, slot ->
+                                        val natural = center.y + sin(Math.toRadians(slot.naturalAngle.toDouble())).toFloat() * labelRadiusY
+                                        slot.y = if (i == 0) natural else maxOf(natural, ordered[i - 1].y + gap)
                                     }
+                                    var limit = bottom
+                                    ordered.asReversed().forEach { slot -> slot.y = minOf(slot.y, limit); limit = slot.y - gap }
                                 }
-                                spreadHalf(rightSlots, 170f)
-                                spreadHalf(leftSlots, 170f)
-                                val slots = straightSlots + rightSlots + leftSlots
 
                                 slots.forEach { slot ->
                                     val item = categoryTotals[slot.idx]
                                     val naturalRad = Math.toRadians(slot.naturalAngle.toDouble())
                                     val naturalDirX = cos(naturalRad).toFloat()
                                     val naturalDirY = sin(naturalRad).toFloat()
-                                    val adjRad = Math.toRadians(slot.angle.toDouble())
-                                    val adjDirX = cos(adjRad).toFloat()
-                                    val adjDirY = sin(adjRad).toFloat()
+                                    val rise = ((slot.y - center.y) / labelRadiusY).coerceIn(-1f, 1f)
+                                    // Near the top and bottom the oval gets narrow; stay clear of the other side's labels.
+                                    val reach = maxOf(sqrt(1f - rise * rise), 0.2f) * labelRadiusX
                                     val isRightHalf = slot.isRightHalf
 
                                     val edgePoint = Offset(center.x + naturalDirX * leaderStart, center.y + naturalDirY * leaderStart)
-                                    val elbowPoint = Offset(center.x + naturalDirX * elbowRadius, center.y + naturalDirY * elbowRadius)
-                                    val labelPoint = Offset(center.x + adjDirX * labelRadiusX, center.y + adjDirY * labelRadiusY)
-                                    drawLine(color = item.category.color, start = edgePoint, end = elbowPoint, strokeWidth = 1.5.dp.toPx())
-                                    drawLine(color = item.category.color, start = elbowPoint, end = labelPoint, strokeWidth = 1.5.dp.toPx())
+                                    val labelPoint = Offset(center.x + if (isRightHalf) reach else -reach, slot.y)
+                                    // The line bends halfway between the slice's direction and its label's.
+                                    val toLabel = labelPoint - center
+                                    val bend = Offset(naturalDirX, naturalDirY) + toLabel / toLabel.getDistance()
+                                    val elbowPoint = center + bend / bend.getDistance() * elbowRadius
+                                    drawLine(color = item.category.color, start = edgePoint, end = elbowPoint, strokeWidth = 1.5.dp.toPx(), alpha = labelAlpha)
+                                    drawLine(color = item.category.color, start = elbowPoint, end = labelPoint, strokeWidth = 1.5.dp.toPx(), alpha = labelAlpha)
 
                                     val textX = labelPoint.x + if (isRightHalf) 4.dp.toPx() else -4.dp.toPx()
                                     val namePaint = android.graphics.Paint().apply {
-                                        color = c.text.toArgb()
+                                        color = c.text.copy(alpha = labelAlpha).toArgb()
                                         textSize = 10.sp.toPx()
                                         isAntiAlias = true
                                         textAlign = if (isRightHalf) android.graphics.Paint.Align.LEFT else android.graphics.Paint.Align.RIGHT
                                         typeface = android.graphics.Typeface.DEFAULT_BOLD
                                     }
                                     val pctPaint = android.graphics.Paint().apply {
-                                        color = item.category.color.toArgb()
+                                        color = item.category.color.copy(alpha = labelAlpha).toArgb()
                                         textSize = 10.sp.toPx()
                                         isAntiAlias = true
                                         textAlign = if (isRightHalf) android.graphics.Paint.Align.LEFT else android.graphics.Paint.Align.RIGHT
@@ -5488,7 +5145,7 @@ private fun AnalyticsOverviewSection(
         }
 
         if (categoryTotals.isNotEmpty()) {
-            Column(verticalArrangement = if (c.isBorderless) Arrangement.spacedBy(0.dp) else Arrangement.spacedBy(4.dp)) {
+            Column(verticalArrangement = if (c.isBorderless) Arrangement.spacedBy(0.dp) else Arrangement.spacedBy(8.dp)) {
             Column(modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = breakdownLabel,
@@ -5506,7 +5163,7 @@ private fun AnalyticsOverviewSection(
                 if (c.isBorderless && idx > 0) HorizontalDivider(color = c.flatDivider)
                 Surface(
                     color = if (c.isBorderless) Color.Transparent else if (active) stats.category.color.copy(alpha = 0.08f) else c.cardBg,
-                    shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
+                    shape = if (c.isBorderless) RoundedCornerShape(0.dp) else TileShape,
                     border = if (c.isBorderless) null else BorderStroke(
                         1.dp,
                         when {
@@ -5527,9 +5184,9 @@ private fun AnalyticsOverviewSection(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Surface(
-                            shape = CircleShape,
+                            shape = TileShape,
                             color = stats.category.color.copy(alpha = 0.15f),
-                            modifier = Modifier.size(46.dp)
+                            modifier = Modifier.size(44.dp)
                         ) {
                             Box(contentAlignment = Alignment.Center) {
                                 Icon(
@@ -5559,18 +5216,9 @@ private fun AnalyticsOverviewSection(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 AmountText(decFormat.format(stats.total), fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = c.textSecondary)
                             }
-                            Spacer(modifier = Modifier.height(13.dp))
-                            LinearProgressIndicator(
-                                progress = { stats.percentage.toFloat() },
-                                color = stats.category.color,
-                                trackColor = c.divider,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                            )
-                            // Spacer matching the "Remaining" text row height in budget boxes — keeps card height identical
-                            Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(9.dp))
+                            FillBar(stats.percentage.toFloat(), stats.category.color)
+                            Spacer(modifier = Modifier.height(4.dp))
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -5628,6 +5276,7 @@ private fun AnalyticsFlowSection(
     var showAverageActiveDay by remember { mutableStateOf(false) }
     val averageAllDay = if (points.isNotEmpty()) total / points.size else 0.0
     val displayAverage = if (showAverageActiveDay) average else averageAllDay
+    val drawIn by rememberDrawIn(pointValues)
 
     Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
         Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5637,7 +5286,7 @@ private fun AnalyticsFlowSection(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column {
-                        AmountText(decFormat.format(total), fontWeight = FontWeight.ExtraBold, fontSize = 24.sp, color = accent)
+                        CountUpAmount(total, { decFormat.format(it) }, fontWeight = FontWeight.ExtraBold, fontSize = 26.sp, color = accent)
                     }
                     Column(
                         horizontalAlignment = Alignment.End,
@@ -5722,37 +5371,34 @@ private fun AnalyticsFlowSection(
                                     )
                                 }
 
-                                var previousOffset: Offset? = null
-                                pointValues.forEachIndexed { index, value ->
-                                    val x = if (pointValues.size == 1) chartWidth / 2f else chartWidth * index / (pointValues.size - 1).toFloat()
-                                    val y = topPad + chartHeight - ((value / maxValue) * chartHeight).toFloat()
-                                    val currentOffset = Offset(x, y)
-
-                                    previousOffset?.let {
-                                        drawLine(
-                                            color = accent,
-                                            start = it,
-                                            end = currentOffset,
-                                            strokeWidth = 3.dp.toPx(),
-                                            cap = StrokeCap.Round
-                                        )
-                                    }
-
-                                    if (index == activePointIndex) {
-                                        drawLine(
-                                            color = accent.copy(alpha = 0.22f),
-                                            start = Offset(x, topPad),
-                                            end = Offset(x, topPad + chartHeight),
-                                            strokeWidth = 2.dp.toPx()
-                                        )
-                                    }
-
-                                    drawCircle(
-                                        color = accent,
-                                        radius = if (index == activePointIndex) 6.dp.toPx() else 4.dp.toPx(),
-                                        center = currentOffset
+                                val spots = pointValues.mapIndexed { index, value ->
+                                    Offset(
+                                        if (pointValues.size == 1) chartWidth / 2f else chartWidth * index / (pointValues.size - 1).toFloat(),
+                                        topPad + chartHeight - ((value / maxValue) * chartHeight).toFloat()
                                     )
-                                    previousOffset = currentOffset
+                                }
+                                val line = Path().apply { spots.forEachIndexed { index, spot -> if (index == 0) moveTo(spot.x, spot.y) else lineTo(spot.x, spot.y) } }
+                                val area = Path().apply {
+                                    addPath(line)
+                                    lineTo(spots.last().x, topPad + chartHeight)
+                                    lineTo(spots.first().x, topPad + chartHeight)
+                                    close()
+                                }
+                                spots.getOrNull(activePointIndex)?.let { spot ->
+                                    drawLine(accent.copy(alpha = 0.3f), Offset(spot.x, topPad), Offset(spot.x, topPad + chartHeight), 1.5.dp.toPx())
+                                }
+                                // The line and the shade under it are drawn from left to right.
+                                clipRect(left = -8.dp.toPx(), right = chartWidth * drawIn + 8.dp.toPx() * drawIn) {
+                                    drawPath(area, Brush.verticalGradient(listOf(accent.copy(alpha = 0.28f), Color.Transparent), topPad, topPad + chartHeight))
+                                    drawPath(line, accent, style = Stroke(2.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                                    spots.forEachIndexed { index, spot ->
+                                        if (index == activePointIndex) {
+                                            drawCircle(c.effectiveBg, 8.dp.toPx(), spot)
+                                            drawCircle(accent, 6.dp.toPx(), spot)
+                                        } else if (pointValues[index] > 0.0) {
+                                            drawCircle(accent, 3.5.dp.toPx(), spot)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5903,6 +5549,7 @@ private fun AnalyticsAccountSection(
         listOf(maxActivity, maxActivity * 0.66, maxActivity * 0.33, 0.0)
     }
     var activeAccountIndex by remember(accountStats) { mutableStateOf(-1) }
+    val drawIn by rememberDrawIn(accountStats)
     val activeAccount = if (activeAccountIndex >= 0) accountStats.getOrNull(activeAccountIndex) else null
 
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -5988,24 +5635,24 @@ private fun AnalyticsAccountSection(
                                     }
 
                                     if (stats.income > 0.0) {
-                                        val barHeight = (barBottom - incomeY).coerceAtLeast(4.dp.toPx())
+                                        val barHeight = (barBottom - incomeY).coerceAtLeast(4.dp.toPx()) * drawIn
                                         val startY = barBottom - barHeight
                                         drawRoundRect(
                                             color = c.income,
                                             topLeft = Offset(incomeCenterX - barWidth / 2f, startY),
                                             size = Size(barWidth, barHeight),
-                                            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
                                             alpha = barAlpha
                                         )
                                     }
                                     if (stats.expense > 0.0) {
-                                        val barHeight = (barBottom - expenseY).coerceAtLeast(4.dp.toPx())
+                                        val barHeight = (barBottom - expenseY).coerceAtLeast(4.dp.toPx()) * drawIn
                                         val startY = barBottom - barHeight
                                         drawRoundRect(
                                             color = c.expense,
                                             topLeft = Offset(expenseCenterX - barWidth / 2f, startY),
                                             size = Size(barWidth, barHeight),
-                                            cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx()),
+                                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
                                             alpha = barAlpha
                                         )
                                     }
@@ -6134,28 +5781,6 @@ private fun AnalyticsAccountSection(
                 }
             }
             } // end Column(spacedBy(8dp))
-        }
-    }
-}
-
-@Composable
-private fun AccountStatChip(
-    label: String,
-    amount: Double,
-    tone: Color,
-    modifier: Modifier = Modifier
-) {
-    val c = LocalAppColors.current
-    val decFormat = remember { DecimalFormat("₹#,##0.00") }
-    Surface(
-        color = tone.copy(alpha = 0.12f),
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, tone.copy(alpha = 0.35f)),
-        modifier = modifier
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(label, color = c.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-            AmountText(decFormat.format(amount), color = tone, fontWeight = FontWeight.Bold, fontSize = 12.sp)
         }
     }
 }
@@ -6796,7 +6421,6 @@ fun BudgetsScreen(
     // Dialog setups
     var showEditCategoryDialog by remember { mutableStateOf<DisplayCategory?>(null) }
     var showBudgetAmountDialog by remember { mutableStateOf<DisplayCategory?>(null) }
-    var showCategoryMenuFor by remember { mutableStateOf<String?>(null) }
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var showBudgetCategoryDetailFor by remember { mutableStateOf<DisplayCategory?>(null) }
     var showBudgetKebabFor by remember { mutableStateOf<String?>(null) }
@@ -6939,8 +6563,8 @@ fun BudgetsScreen(
         modifier = Modifier
             .fillMaxSize()
             .testTag("budgets_scroll_column"),
-        contentPadding = if (c.isBorderless) PaddingValues(horizontal = 6.dp, vertical = 4.dp) else PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        contentPadding = PaddingValues(start = if (c.isBorderless) 6.dp else 12.dp, end = if (c.isBorderless) 6.dp else 12.dp, top = 4.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Upper Title HUD
         item {
@@ -6950,43 +6574,14 @@ fun BudgetsScreen(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = c.cardBg,
-                        shape = RoundedCornerShape(24.dp),
-                        border = BorderStroke(1.dp, c.subtleBorder),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            IconButton(
-                                onClick = { viewModel.setMonthYear(shiftMonthYear(rawMonthYear, -1)) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(Icons.Default.ChevronLeft, contentDescription = "Previous month", tint = c.accent, modifier = Modifier.size(20.dp))
-                            }
-                            Text(
-                                text = formatDisplay.format(currentMonthDate),
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                color = c.text,
-                                modifier = Modifier.weight(1f),
-                                textAlign = TextAlign.Center,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            IconButton(
-                                onClick = { viewModel.setMonthYear(shiftMonthYear(rawMonthYear, 1)) },
-                                modifier = Modifier.size(36.dp)
-                            ) {
-                                Icon(Icons.Default.ChevronRight, contentDescription = "Next month", tint = c.accent, modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    } // end period Surface
+                    PeriodStepper(
+                        label = formatDisplay.format(currentMonthDate),
+                        position = currentMonthDate.time,
+                        onPrevious = { viewModel.setMonthYear(shiftMonthYear(rawMonthYear, -1)) },
+                        onNext = { viewModel.setMonthYear(shiftMonthYear(rawMonthYear, 1)) },
+                        modifier = Modifier.weight(1f),
+                        unit = "month"
+                    )
 
                     val budgetCtx2 = LocalContext.current
                     Box {
@@ -7055,51 +6650,15 @@ fun BudgetsScreen(
             }
         }
 
-        // Tab Selector for Expense vs Income Categories — same pill-segment style as the
-        // Credit Cards Available/Outstanding toggle in Accounts Center.
         item {
-            Surface(
-                color = c.panelBg,
-                shape = RoundedCornerShape(percent = 50),
-                border = BorderStroke(1.dp, c.border),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row {
-                    val isExp = activeCategoryTypeTab == "EXPENSE"
-                    Text(
-                        "Expense Categories",
-                        color = if (isExp) c.bg else c.textSecondary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(if (isExp) c.accent else Color.Transparent)
-                            .clickable { viewModel.setBudgetCategoryTab("EXPENSE") }
-                            .padding(vertical = 10.dp)
-                            .testTag("categories_tab_expense")
-                    )
-                    Text(
-                        "Income Categories",
-                        color = if (!isExp) c.bg else c.textSecondary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(if (!isExp) c.accent else Color.Transparent)
-                            .clickable { viewModel.setBudgetCategoryTab("INCOME") }
-                            .padding(vertical = 10.dp)
-                            .testTag("categories_tab_income")
-                    )
-                }
-            }
+            PillToggle(
+                options = listOf("Expense Categories", "Income Categories"),
+                selected = if (activeCategoryTypeTab == "EXPENSE") 0 else 1,
+                onSelect = { viewModel.setBudgetCategoryTab(if (it == 0) "EXPENSE" else "INCOME") },
+                modifier = Modifier.fillMaxWidth(),
+                height = 42.dp,
+                tags = listOf("categories_tab_expense", "categories_tab_income")
+            )
         }
 
         // Aggregate Overarching Budget Status card
@@ -7122,20 +6681,7 @@ fun BudgetsScreen(
                 val overBudget = globalBudgetLimit > 0 && globalBudgetSpend > globalBudgetLimit
                 val accentColor = if (overBudget) c.expense else budgetProgressColor(percent, c)
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(
-                                    accentColor.copy(alpha = 0.18f),
-                                    c.panelBg
-                                )
-                            )
-                        )
-                        .border(1.dp, accentColor.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
-                ) {
+                Box(Modifier.fillMaxWidth().heroCard(c, accentColor, boxInFlat = true)) {
                     Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -7151,11 +6697,8 @@ fun BudgetsScreen(
                                     color = c.textSecondary
                                 )
                                 Spacer(Modifier.height(2.dp))
-                                AmountText(
-                                    text = decFormat.format(globalBudgetSpend),
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 26.sp,
-                                    color = accentColor
+                                CountUpAmount(
+                                    globalBudgetSpend, { decFormat.format(it) }, fontWeight = FontWeight.ExtraBold, fontSize = 30.sp, color = accentColor
                                 )
                             }
                             Column(horizontalAlignment = Alignment.End) {
@@ -7178,25 +6721,7 @@ fun BudgetsScreen(
                         }
                         if (globalBudgetLimit > 0) {
                             Spacer(Modifier.height(12.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(c.divider)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(progressFraction)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                listOf(accentColor.copy(0.7f), accentColor)
-                                            )
-                                        )
-                                )
-                            }
+                            FillBar(progressFraction, accentColor, height = 9.dp)
                             if (overBudget) {
                                 Spacer(Modifier.height(6.dp))
                                 AmountText(
@@ -7231,17 +6756,7 @@ fun BudgetsScreen(
                     val overTarget = incomeReceivedTotal >= incomeExpectedTotal
                     val incColor = if (overTarget) c.income else c.accent
 
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(
-                                Brush.horizontalGradient(
-                                    listOf(incColor.copy(alpha = 0.18f), c.panelBg)
-                                )
-                            )
-                            .border(1.dp, incColor.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
-                    ) {
+                    Box(Modifier.fillMaxWidth().heroCard(c, incColor, boxInFlat = true)) {
                         Column(modifier = Modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -7257,11 +6772,8 @@ fun BudgetsScreen(
                                         color = c.textSecondary
                                     )
                                     Spacer(Modifier.height(2.dp))
-                                    AmountText(
-                                        text = decFormat.format(incomeReceivedTotal),
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 26.sp,
-                                        color = incColor
+                                    CountUpAmount(
+                                        incomeReceivedTotal, { decFormat.format(it) }, fontWeight = FontWeight.ExtraBold, fontSize = 30.sp, color = incColor
                                     )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
@@ -7280,25 +6792,7 @@ fun BudgetsScreen(
                                 }
                             }
                             Spacer(Modifier.height(12.dp))
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp))
-                                    .background(c.divider)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(incFraction)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(3.dp))
-                                        .background(
-                                            Brush.horizontalGradient(
-                                                listOf(incColor.copy(0.7f), incColor)
-                                            )
-                                        )
-                                )
-                            }
+                            FillBar(incFraction, incColor, height = 9.dp)
                             if (overTarget) {
                                 Spacer(Modifier.height(6.dp))
                                 AmountText(
@@ -7382,7 +6876,7 @@ fun BudgetsScreen(
                     val isTourCategory = cat.name == tourBudgetCategory?.name
                     Surface(
                         color = if (c.isBorderless) Color.Transparent else if (isDragging) c.surfaceVariant else c.cardBg,
-                        shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(16.dp),
+                        shape = if (c.isBorderless) RoundedCornerShape(0.dp) else TileShape,
                         border = if (isHighlighted) BorderStroke(2.dp, c.accent.copy(alpha = 0.35f + budgetHighlightAlpha.value * 0.65f))
                                  else if (c.isBorderless) null else BorderStroke(1.dp, if (isDragging) cat.color else cat.color.copy(alpha = 0.45f)),
                         modifier = Modifier
@@ -7441,7 +6935,7 @@ fun BudgetsScreen(
                     ) {
                         Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Surface(shape = CircleShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(46.dp)) {
+                                Surface(shape = TileShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(44.dp)) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(imageVector = cat.icon, contentDescription = cat.name, tint = cat.color, modifier = Modifier.size(24.dp))
                                     }
@@ -7489,12 +6983,8 @@ fun BudgetsScreen(
                                             fontSize = 12.sp, fontWeight = FontWeight.Bold, color = progressColor
                                         )
                                     }
-                                    LinearProgressIndicator(
-                                        progress = { ratio.toFloat().coerceIn(0f, 1f) },
-                                        color = progressColor,
-                                        trackColor = c.text.copy(alpha = 0.05f),
-                                        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
-                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    FillBar(ratio.toFloat(), progressColor)
                                 }
                             }
                         }
@@ -7533,7 +7023,7 @@ fun BudgetsScreen(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(shape = CircleShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(46.dp)) {
+                            Surface(shape = TileShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(44.dp)) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(imageVector = cat.icon, contentDescription = cat.name, tint = cat.color, modifier = Modifier.size(24.dp))
                                 }
@@ -7598,7 +7088,7 @@ fun BudgetsScreen(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(shape = CircleShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(46.dp)) {
+                            Surface(shape = TileShape, color = cat.color.copy(alpha = 0.15f), modifier = Modifier.size(44.dp)) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(imageVector = cat.icon, contentDescription = cat.name, tint = cat.color, modifier = Modifier.size(24.dp))
                                 }
@@ -8058,7 +7548,7 @@ fun BudgetsScreen(
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
         ) {
             EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-            Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+            Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
                 Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                     // ── Top bar ──────────────────────────────────────────────
                     Surface(shadowElevation = 6.dp, color = c.bg) {
@@ -8144,7 +7634,8 @@ fun BudgetsScreen(
                                     // Fill bar with text inside
                                     Box(modifier = Modifier.fillMaxWidth().height(44.dp).border(1.5.dp, progressColor.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).clip(RoundedCornerShape(8.dp))) {
                                         Box(modifier = Modifier.fillMaxSize().background(progressColor.copy(alpha = 0.07f)))
-                                        Box(modifier = Modifier.fillMaxWidth(fillFraction).fillMaxHeight().background(progressColor.copy(alpha = 0.65f)))
+                                        val shownFill by rememberFill(fillFraction)
+                                        Box(modifier = Modifier.fillMaxWidth(shownFill).fillMaxHeight().background(progressColor.copy(alpha = 0.65f)))
                                         Row(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                             Text(String.format(Locale.getDefault(), "%.1f%%", percentUsed) + " of budget", fontSize = 13.sp, color = c.text, fontWeight = FontWeight.Bold)
                                             if (totalBudgetedSpend > 0) Text(String.format(Locale.getDefault(), "%.1f%%", ofTotalPct) + " of total", fontSize = 11.sp, color = c.text.copy(alpha = 0.75f))
@@ -8173,15 +7664,7 @@ fun BudgetsScreen(
                                             fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color(0xFF3B82F6)
                                         )
                                     }
-                                    Box(modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(c.divider)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(monthProgressFraction)
-                                                .fillMaxHeight()
-                                                .clip(RoundedCornerShape(3.dp))
-                                                .background(Color(0xFF3B82F6))
-                                        )
-                                    }
+                                    FillBar(monthProgressFraction, Color(0xFF3B82F6), height = 6.dp)
                                     HorizontalDivider(color = c.divider)
                                     // 3-column: avg spent / daily target / left per day — equal, centered
                                     Row(modifier = Modifier.fillMaxWidth()) {
@@ -8608,6 +8091,17 @@ fun BudgetsScreen(
     }
 }
 
+/** One of the two headline boxes on Accounts. */
+@Composable
+private fun BalanceTile(label: String, amount: Double, color: Color, format: (Double) -> String, modifier: Modifier = Modifier) {
+    val c = LocalAppColors.current
+    Column(modifier.heroCard(c, color).padding(horizontal = if (c.isBorderless) 6.dp else 16.dp, vertical = 16.dp)) {
+        Text(label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(4.dp))
+        CountUpAmount(amount, format, fontWeight = FontWeight.ExtraBold, fontSize = headlineAmountFontSize(format(amount)), color = color)
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SCREEN 4 — ACCOUNTS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -8765,8 +8259,8 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
         modifier = Modifier
             .fillMaxSize()
             .testTag("accounts_scroll_column"),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Upper balance HUD
         item {
@@ -8856,64 +8350,31 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
         item {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Surface(
-                        color = c.panelBg,
-                        shape = RoundedCornerShape(18.dp),
-                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+                    // A balance is green, or red below zero; what's owed on cards is red with a minus sign, and
+                    // green with a plus once the cards were overpaid.
+                    BalanceTile(
+                        label = "Available Balance",
+                        amount = totalAvailableBalance,
+                        color = if (totalAvailableBalance >= 0) c.income else c.expense,
+                        format = { if (showTotal) decFormat.format(it) else "₹ ••••" },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
-                            Text("Available Balance", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold, color = c.accent, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Spacer(Modifier.height(6.dp))
-                            val balanceFormatted = if (showTotal) decFormat.format(totalAvailableBalance) else "₹ ••••"
-                            AmountText(
-                                text = balanceFormatted,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = headlineAmountFontSize(balanceFormatted),
-                                color = if (totalAvailableBalance >= 0) c.income else c.expense,
-                                maxLines = 2
-                            )
-                        }
-                    }
-                    Surface(
-                        color = c.panelBg,
-                        shape = RoundedCornerShape(18.dp),
-                        border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
+                    )
+                    val isTotalCreditBalance = !ccViewMode && totalOutstandingCredit < -0.009
+                    BalanceTile(
+                        label = if (ccViewMode) "Available Credit" else "Outstanding",
+                        amount = if (ccViewMode) totalAvailableCredit else totalOutstandingCredit,
+                        color = if (ccViewMode || isTotalCreditBalance) c.income else c.expense,
+                        format = { amount ->
+                            val text = decFormat.format(kotlin.math.abs(amount))
+                            when {
+                                !showTotal -> "₹ ••••"
+                                !ccViewMode && amount < -0.009 -> "+$text"
+                                !ccViewMode && amount > 0.009 -> "-$text"
+                                else -> text
+                            }
+                        },
                         modifier = Modifier.weight(1f)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 18.dp)) {
-                            Text(
-                                if (ccViewMode) "Available Credit" else "Outstanding",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                color = if (ccViewMode) c.accent else c.expense,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            val isTotalCreditBalance = !ccViewMode && totalOutstandingCredit < -0.009
-                            val creditFormatted = if (showTotal) {
-                                val amt = if (ccViewMode) totalAvailableCredit else totalOutstandingCredit
-                                val formatted = decFormat.format(kotlin.math.abs(amt))
-                                // Outstanding is shown in red — prefix a minus sign to match this
-                                // app's usual "red = negative" convention instead of a plain positive number.
-                                // A net credit balance (cards overpaid more than they owe) instead
-                                // shows as "+₹X" in green.
-                                when {
-                                    isTotalCreditBalance -> "+$formatted"
-                                    !ccViewMode && amt > 0.009 -> "-$formatted"
-                                    else -> formatted
-                                }
-                            } else "₹ ••••"
-                            Text(
-                                text = creditFormatted,
-                                fontWeight = FontWeight.ExtraBold,
-                                fontSize = headlineAmountFontSize(creditFormatted),
-                                color = if (ccViewMode || isTotalCreditBalance) c.income else c.expense,
-                                maxLines = 2
-                            )
-                        }
-                    }
+                    )
                 }
                 // Combined view: spending power when Available is selected (Balance + Credit),
                 // or net worth after debt when Outstanding is selected (Balance − Outstanding).
@@ -8925,13 +8386,9 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                 ) {
                     Text("Combined:", fontSize = 11.sp, color = c.textSecondary, maxLines = 1)
                     Spacer(Modifier.width(4.dp))
-                    AmountText(
-                        text = if (showTotal) decFormat.format(combinedTotal) else "₹ ••••",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = if (combinedTotal >= 0) c.income else c.expense,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    CountUpAmount(
+                        combinedTotal, { if (showTotal) decFormat.format(it) else "₹ ••••" },
+                        fontSize = 13.sp, fontWeight = FontWeight.Bold, color = if (combinedTotal >= 0) c.income else c.expense
                     )
                 }
             }
@@ -8947,10 +8404,10 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     contentColor = c.text
                 ),
                 border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
-                shape = RoundedCornerShape(16.dp),
+                shape = TileShape,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(52.dp),
+                    .height(50.dp),
                 enabled = activeAccounts.size >= 2
             ) {
                 Icon(Icons.Default.SwapHoriz, contentDescription = "Transfer icon")
@@ -9032,34 +8489,14 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                     Text(groupLabel, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = c.text)
                                 }
                                 if (groupLabel == "Credit Cards") {
-                                    Surface(
-                                        color = c.panelBg,
-                                        shape = RoundedCornerShape(percent = 50),
-                                        border = BorderStroke(1.dp, c.border)
-                                    ) {
-                                        Row {
-                                            Text(
-                                                "Available",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (ccViewMode) c.bg else c.textSecondary,
-                                                modifier = Modifier
-                                                    .background(if (ccViewMode) c.accent else Color.Transparent, RoundedCornerShape(percent = 50))
-                                                    .clickable { viewModel.setCcAvailableViewMode(true) }
-                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                            )
-                                            Text(
-                                                "Outstanding",
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (!ccViewMode) c.bg else c.textSecondary,
-                                                modifier = Modifier
-                                                    .background(if (!ccViewMode) c.accent else Color.Transparent, RoundedCornerShape(percent = 50))
-                                                    .clickable { viewModel.setCcAvailableViewMode(false) }
-                                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                                            )
-                                        }
-                                    }
+                                    PillToggle(
+                                        options = listOf("Available", "Outstanding"),
+                                        selected = if (ccViewMode) 0 else 1,
+                                        onSelect = { viewModel.setCcAvailableViewMode(it == 0) },
+                                        modifier = Modifier.width(196.dp),
+                                        fontSize = 11.sp,
+                                        height = 32.dp
+                                    )
                                 }
                             }
                             // One combined card per group — individual rows separated by a
@@ -9087,15 +8524,12 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .clickable { selectedAccountForEdit = acc }
-                                                .padding(18.dp),
+                                                .padding(horizontal = 14.dp, vertical = 13.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            WalletIconGlyph(
-                                                iconKey = acc.iconName,
-                                                fallback = walletIconFor(acc.name, acc.type, acc.iconName),
-                                                tint = color,
-                                                size = 24.dp
-                                            )
+                                            Box(Modifier.size(42.dp).clip(TileShape).background(color.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
+                                                WalletIconGlyph(acc.iconName, walletIconFor(acc.name, acc.type, acc.iconName), color, 22.dp)
+                                            }
 
                                             Spacer(modifier = Modifier.width(14.dp))
 
@@ -10242,33 +9676,12 @@ fun AutoScanHubScreen(
                     // Scan range: a pill toggle, like the other choices of this kind.
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("SCAN RANGE", fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.8.sp, color = c.textSecondary)
-                        Surface(
-                            color = c.panelBg,
-                            shape = RoundedCornerShape(percent = 50),
-                            border = BorderStroke(1.dp, c.border),
+                        PillToggle(
+                            options = listOf("This month", "Last 2 months", "Last 3 months"),
+                            selected = smsScanMonthsBack - 1,
+                            onSelect = { viewModel.setSmsScanMonthsBack(it + 1) },
                             modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row {
-                                listOf(1 to "This month", 2 to "Last 2 months", 3 to "Last 3 months").forEach { (months, label) ->
-                                    val selected = smsScanMonthsBack == months
-                                    Text(
-                                        label,
-                                        color = if (selected) c.bg else c.textSecondary,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(percent = 50))
-                                            .background(if (selected) c.accent else Color.Transparent)
-                                            .clickable { viewModel.setSmsScanMonthsBack(months) }
-                                            .padding(vertical = 9.dp)
-                                    )
-                                }
-                            }
-                        }
+                        )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
@@ -10758,25 +10171,16 @@ fun AutoScanHubScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Surface(color = c.panelBg, shape = RoundedCornerShape(percent = 50), border = BorderStroke(1.dp, c.border)) {
-                                Row {
-                                    listOf("CATEGORY" to "Category", "MERCHANT" to "Merchant", "NEWEST" to "Newest").forEach { (key, label) ->
-                                        val selected = rulesSort == key
-                                        Text(
-                                            label,
-                                            color = if (selected) Color.White else c.textSecondary,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 10.sp,
-                                            maxLines = 1,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(percent = 50))
-                                                .background(if (selected) rulesPurple else Color.Transparent)
-                                                .clickable { viewModel.setMerchantRulesSort(key) }
-                                                .padding(horizontal = 9.dp, vertical = 5.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            val sorts = listOf("CATEGORY", "MERCHANT", "NEWEST")
+                            PillToggle(
+                                options = listOf("Category", "Merchant", "Newest"),
+                                selected = sorts.indexOf(rulesSort),
+                                onSelect = { viewModel.setMerchantRulesSort(sorts[it]) },
+                                modifier = Modifier.width(216.dp),
+                                fontSize = 10.sp,
+                                height = 30.dp,
+                                highlight = rulesPurple
+                            )
                         }
                         // Each rule with its category's own name, icon and color.
                         val rulesWithCategory = merchantRules.map { rule ->
@@ -11312,7 +10716,7 @@ fun AddTransactionDialog(
                 android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             )
         }
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             // Manual "pan" instead of a Window-level SOFT_INPUT_ADJUST_PAN: this dialog's
             // Window already has decorFitsSystemWindows(false) set (edge-to-edge), and once
             // that's set Android expects the app to handle IME insets itself rather than
@@ -11593,18 +10997,18 @@ fun AddTransactionDialog(
 
                     @Composable
                     fun TypeToggle(modifier: Modifier) {
-                        Row(modifier = modifier.background(c.text.copy(0.05f), RoundedCornerShape(6.dp)).padding((2.dp * scale).coerceAtLeast(1.dp))) {
-                            listOf("EXPENSE" to "Expense", "INCOME" to "Income").forEach { (type, label) ->
-                                val sel = transactionType == type
-                                Box(
-                                    modifier = Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(5.dp)).background(if (sel) (if (type == "EXPENSE") c.expense else c.income) else Color.Transparent).clickable { transactionType = type; categorySelection = if (type == "EXPENSE") "FOOD" else "SALARY" },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    var fs by remember(scale) { mutableStateOf(tgFsz.sp) }
-                                    Text(label, color = if (sel) Color.White else c.textSecondary, fontWeight = FontWeight.Bold, fontSize = fs, style = centeredBtnTextStyle, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false, onTextLayout = { r -> if (r.hasVisualOverflow && fs.value > 9f) fs = (fs.value * 0.85f).sp })
-                                }
-                            }
-                        }
+                        PillToggle(
+                            options = listOf("Expense", "Income"),
+                            selected = if (transactionType == "INCOME") 1 else 0,
+                            onSelect = { index ->
+                                transactionType = if (index == 1) "INCOME" else "EXPENSE"
+                                categorySelection = if (index == 1) "SALARY" else "FOOD"
+                            },
+                            modifier = modifier,
+                            fontSize = tgFsz.sp,
+                            highlight = if (transactionType == "INCOME") c.income else c.expense,
+                            highlightText = Color.White
+                        )
                     }
 
                     @Composable
@@ -11698,7 +11102,7 @@ fun AddTransactionDialog(
                                     Text(when { calcResult != null -> "₹ ${formatCalcNum(calcResult)}"; calcExpr.isEmpty() -> "₹ 0"; else -> "₹ $calcExpr" }, fontSize = amtFs, fontWeight = FontWeight.Bold, color = amountColor, textAlign = TextAlign.End, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false, onTextLayout = { r -> if (r.hasVisualOverflow && amtFs.value > 12f) amtFs = (amtFs.value * 0.85f).sp })
                                 }
                                 Spacer(Modifier.width(8.dp))
-                                Box(modifier = Modifier.size(bsSz).clip(RoundedCornerShape(8.dp)).background(c.accent.copy(0.12f)).combinedClickable(onClick = { onCalcKey("⌫") }, onLongClick = { onCalcKey("C") }), contentAlignment = Alignment.Center) {
+                                Box(modifier = Modifier.size(bsSz).clip(CircleShape).background(c.accent.copy(0.12f)).combinedClickable(onClick = { onCalcKey("⌫") }, onLongClick = { onCalcKey("C") }), contentAlignment = Alignment.Center) {
                                     Text("⌫", fontSize = (bsSz.value * 0.44f).sp, fontWeight = FontWeight.Bold, color = c.accent)
                                 }
                             }
@@ -11724,7 +11128,10 @@ fun AddTransactionDialog(
                                             val kBg  = if (role == "op") c.accent.copy(0.09f) else Color.Transparent
                                             val kClr = if (role == "op") c.accent else c.text
                                             val kBdr = if (role == "op") BorderStroke(0.5.dp, c.accent.copy(0.5f)) else BorderStroke(0.5.dp, c.text.copy(0.22f))
-                                            Box(modifier = Modifier.weight(1f).fillMaxHeight().padding(1.5.dp).clip(RoundedCornerShape(4.dp)).background(kBg).border(kBdr, RoundedCornerShape(4.dp)).clickable { onCalcKey(key) }, contentAlignment = Alignment.Center) {
+                                            Box(
+                                                Modifier.weight(1f).fillMaxHeight().padding(2.5.dp).bouncyClickable(TileShape) { onCalcKey(key) }.background(kBg).border(kBdr, TileShape),
+                                                contentAlignment = Alignment.Center
+                                            ) {
                                                 var fs by remember(kH, kW, role) { mutableStateOf((if (role == "num") kNumFsInit else kOpFsInit).sp) }
                                                 Text(key, fontSize = fs, fontWeight = if (role == "num") FontWeight.Medium else FontWeight.Bold, color = kClr, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false, onTextLayout = { r -> if (r.hasVisualOverflow && fs.value > 8f) fs = (fs.value * 0.85f).sp })
                                             }
@@ -11951,7 +11358,7 @@ private fun FullScreenEditorDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.dialogBg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.dialogBg) {
             // safeDrawingPadding on the column handles ALL insets (status bar, nav bar,
             // display cutout) in a single modifier, preventing double-counting and
             // avoiding lateral shifts in landscape mode.
@@ -12019,12 +11426,13 @@ private fun AdaptiveEditorDialog(
         ) {
             Surface(
                 modifier = Modifier
+                    .popIn()
                     .fillMaxWidth(0.94f)
                     .widthIn(max = 520.dp)
                     .heightIn(max = maxHeight * 0.90f),
                 color = c.dialogBg,
                 border = c.dialogOutline?.let { BorderStroke(1.dp, it) },
-                shape = RoundedCornerShape(16.dp)
+                shape = RoundedCornerShape(24.dp)
             ) {
                 Column {
                     // ── Header ──────────────────────────────────
@@ -12654,10 +12062,11 @@ private fun PickerButton(
     }
 }
 
-/** Outline for an AlertDialog drawn in the page color (see [AppColors.dialogOutline]); the 28dp
+/** The opening animation of an AlertDialog, and its outline when it is drawn in the page color (see [AppColors.dialogOutline]); the 28dp
  *  corners match AlertDialog's default (extra large) shape. No outline in themes that don't need one. */
+@Composable
 private fun Modifier.dialogOutline(c: AppColors): Modifier =
-    c.dialogOutline?.let { border(1.dp, it, RoundedCornerShape(28.dp)) } ?: this
+    popIn().then(c.dialogOutline?.let { Modifier.border(1.dp, it, RoundedCornerShape(28.dp)) } ?: Modifier)
 
 @Composable
 private fun ModernDialogFrame(
@@ -12692,6 +12101,7 @@ private fun ModernDialogFrame(
                 tonalElevation = 0.dp,
                 shadowElevation = 12.dp,
                 modifier = Modifier
+                    .popIn()
                     .fillMaxWidth(0.92f)
                     .widthIn(max = 460.dp)
                     .heightIn(max = maxHeight * 0.88f)
@@ -13440,8 +12850,6 @@ fun BackupDialog(
     // UI states
     var isBackingUp by remember { mutableStateOf(false) }
     var backupStatusText by remember { mutableStateOf("") }
-    var tempPathInput by remember(customBackupPath) { mutableStateOf(customBackupPath) }
-    var isEditingPath by remember { mutableStateOf(false) }
     var restoreConfirmItem by remember { mutableStateOf<com.example.viewmodel.BackupItem?>(null) }
     var isRestoring by remember { mutableStateOf(false) }
     var exportedCsv by remember { mutableStateOf(false) }
@@ -13507,7 +12915,7 @@ fun BackupDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                 Surface(shadowElevation = 6.dp, color = c.bg) {
                     Row(
@@ -13642,33 +13050,12 @@ fun BackupDialog(
                     ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             BackupSectionLabel("AUTOMATIC BACKUP")
-                            Surface(
-                                color = c.panelBg,
-                                shape = RoundedCornerShape(percent = 50),
-                                border = BorderStroke(1.dp, c.border),
+                            PillToggle(
+                                options = backupFrequencies.map { it.second },
+                                selected = backupFrequencies.indexOfFirst { it.first == freq },
+                                onSelect = { viewModel.setBackupFrequency(backupFrequencies[it].first) },
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row {
-                                    backupFrequencies.forEach { (value, label) ->
-                                        val active = freq == value
-                                        Text(
-                                            label,
-                                            color = if (active) c.bg else c.textSecondary,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            textAlign = TextAlign.Center,
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clip(RoundedCornerShape(percent = 50))
-                                                .background(if (active) c.accent else Color.Transparent)
-                                                .clickable { viewModel.setBackupFrequency(value) }
-                                                .padding(vertical = 9.dp)
-                                        )
-                                    }
-                                }
-                            }
+                            )
                         }
                     } // end ProGate (automatic backup)
                     if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
@@ -14272,7 +13659,7 @@ fun ProUpgradeDialog(
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             val pageScroll = rememberScrollState()
             val pageScrolled by remember { derivedStateOf { pageScroll.value > 0 } }
             val topEdgeAlpha by animateFloatAsState(if (pageScrolled) 1f else 0f, label = "ProPageTopEdge")
@@ -15323,188 +14710,6 @@ private fun PeriodPickerList(
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────────
-// GESTURE RECOGNITION OVERLAY
-// Passively observes all touch strokes (never consumes events) and triggers:
-//   • Draw "S"               → Scan Inbox
-//   • Draw clockwise arc/⭕  → Backup
-//   • Draw counter-clockwise arc/⭕ → Restore
-// ──────────────────────────────────────────────────────────────────────────────
-
-@Composable
-fun GestureRecognitionOverlay(
-    onScan: () -> Unit,
-    onBackup: () -> Unit,
-    onRestore: () -> Unit
-) {
-    val c = LocalAppColors.current
-    var strokePoints by remember { mutableStateOf<List<androidx.compose.ui.geometry.Offset>>(emptyList()) }
-    var label by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    Box(modifier = Modifier.fillMaxSize()) {
-        // Draw the user's stroke as a glowing trail
-        if (strokePoints.size > 1) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val path = Path()
-                path.moveTo(strokePoints.first().x, strokePoints.first().y)
-                strokePoints.drop(1).forEach { path.lineTo(it.x, it.y) }
-                drawPath(
-                    path = path,
-                    color = c.accent.copy(alpha = 0.55f),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(
-                        width = 6.dp.toPx(),
-                        cap = StrokeCap.Round,
-                        join = androidx.compose.ui.graphics.drawscope.Stroke.DefaultMiter.let {
-                            androidx.compose.ui.graphics.StrokeJoin.Round
-                        }
-                    )
-                )
-            }
-        }
-
-        // Gesture feedback badge
-        label?.let { lbl ->
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(horizontal = 32.dp),
-                color = c.accent.copy(alpha = 0.92f),
-                shape = RoundedCornerShape(20.dp),
-                shadowElevation = 12.dp
-            ) {
-                Text(
-                    lbl,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 28.dp, vertical = 14.dp)
-                )
-            }
-        }
-
-        // Invisible passthrough layer — observes touches via PointerEventPass.Final
-        // so it never blocks scrolling, tapping, or swipe navigation below.
-        Box(modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val pts = mutableListOf(down.position)
-                    strokePoints = pts.toList()
-
-                    do {
-                        val event = awaitPointerEvent(PointerEventPass.Final)
-                        event.changes.firstOrNull { it.id == down.id }?.let {
-                            pts.add(it.position)
-                            strokePoints = pts.toList()
-                        }
-                    } while (event.changes.any { it.pressed })
-
-                    // Analyse stroke
-                    val gesture = detectDrawnGesture(pts)
-                    if (gesture != null) {
-                        label = when (gesture) {
-                            "SCAN"    -> "✦ Scanning Inbox…"
-                            "BACKUP"  -> "✦ Backup…"
-                            "RESTORE" -> "✦ Restore…"
-                            else      -> null
-                        }
-                        scope.launch {
-                            kotlinx.coroutines.delay(150)
-                            when (gesture) {
-                                "SCAN"    -> onScan()
-                                "BACKUP"  -> onBackup()
-                                "RESTORE" -> onRestore()
-                            }
-                            kotlinx.coroutines.delay(1400)
-                            label = null
-                            strokePoints = emptyList()
-                        }
-                    } else {
-                        scope.launch {
-                            kotlinx.coroutines.delay(250)
-                            strokePoints = emptyList()
-                        }
-                    }
-                }
-            }
-        )
-    }
-}
-
-/**
- * Recognises three gesture shapes from a list of screen-space points:
- *
- *  "SCAN"    — Letter "S": non-closed stroke with ≥2 horizontal direction reversals
- *  "BACKUP"  — Clockwise arc/circle (positive shoelace signed area in screen coords)
- *  "RESTORE" — Counter-clockwise arc/circle (negative signed area)
- *
- * Returns null for any stroke that doesn't clearly match a shape, so normal
- * taps, scrolls, and swipes are never misidentified.
- */
-private fun detectDrawnGesture(stroke: List<androidx.compose.ui.geometry.Offset>): String? {
-    if (stroke.size < 12) return null
-
-    // Total arc-length of the stroke
-    val strokeLen = stroke.zipWithNext().sumOf { (a, b) ->
-        sqrt(((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)).toDouble())
-    }.toFloat()
-    if (strokeLen < 160f) return null   // too short — filter out taps & micro-swipes
-
-    val minX = stroke.minOf { it.x }; val maxX = stroke.maxOf { it.x }
-    val minY = stroke.minOf { it.y }; val maxY = stroke.maxOf { it.y }
-    val w = maxX - minX
-    val h = maxY - minY
-
-    // ── Closed-loop test ──────────────────────────────────────────────────────
-    val start = stroke.first(); val end = stroke.last()
-    val closure = sqrt(((start.x - end.x) * (start.x - end.x) + (start.y - end.y) * (start.y - end.y)).toDouble()).toFloat()
-    val isClosed = closure < strokeLen * 0.38f && w > 55f && h > 55f
-
-    if (isClosed) {
-        // Signed area via the shoelace formula.
-        // In screen coords (Y downward): positive → clockwise, negative → CCW.
-        var signedArea = 0.0
-        for (i in stroke.indices) {
-            val a = stroke[i]; val b = stroke[(i + 1) % stroke.size]
-            signedArea += (a.x.toDouble() * b.y - b.x.toDouble() * a.y)
-        }
-        return if (signedArea > 0.0) "BACKUP" else "RESTORE"
-    }
-
-    // ── S-shape test ─────────────────────────────────────────────────────────
-    // Must be taller than wide (portrait orientation of the letter),
-    // have significant height, and at least 2 reversals on the X axis.
-    if (h > 80f && w > 35f) {
-        val xChanges = countDirectionChanges(stroke.map { it.x }, minDelta = w * 0.18f)
-        if (xChanges >= 2) return "SCAN"
-    }
-
-    return null
-}
-
-/**
- * Counts how many times a 1-D sequence of float values reverses direction,
- * ignoring reversals smaller than [minDelta] to suppress noise.
- */
-private fun countDirectionChanges(values: List<Float>, minDelta: Float = 15f): Int {
-    var changes = 0
-    var prevDir = 0
-    var anchor = values.firstOrNull() ?: return 0
-    for (v in values) {
-        val delta = v - anchor
-        if (kotlin.math.abs(delta) >= minDelta) {
-            val dir = if (delta > 0) 1 else -1
-            if (prevDir != 0 && dir != prevDir) changes++
-            prevDir = dir
-            anchor = v
-        }
-    }
-    return changes
-}
-
 // ── Upcoming (planned income & expenses) ─────────────────────────────────────
 // Reminders for future bills/income kept apart from transactions (see UpcomingSchedule), so
 // they never change account balances, Records, Analytics or Budgets.
@@ -15592,7 +14797,7 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         EdgeToEdgeDialogWindowEffect(isDarkBackground = c.isDark)
-        Surface(modifier = Modifier.fillMaxSize(), color = c.bg) {
+        Surface(modifier = Modifier.fillMaxSize().riseIn(), color = c.bg) {
             Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
                 Surface(shadowElevation = 6.dp, color = c.bg) {
                     Row(
@@ -15629,37 +14834,15 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item(key = "tabs") {
-                        Surface(
-                            color = c.panelBg,
-                            shape = RoundedCornerShape(percent = 50),
-                            border = BorderStroke(1.dp, c.border),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row {
-                                listOf(false to "Upcoming", true to "Completed").forEach { (completedTab, label) ->
-                                    val selected = showCompleted == completedTab
-                                    val newCount = if (completedTab) {
-                                        history.count { BillAutomation.doneRowKey(it.id) in newRows }
-                                    } else {
-                                        items.count { BillAutomation.itemRowKey(it.id) in newRows && UpcomingSchedule.nextDue(it) != null }
-                                    }
-                                    Text(
-                                        if (newCount > 0) "$label · $newCount new" else label,
-                                        color = if (selected) c.bg else c.textSecondary,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 12.sp,
-                                        maxLines = 1,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(percent = 50))
-                                            .background(if (selected) c.accent else Color.Transparent)
-                                            .clickable { showCompleted = completedTab }
-                                            .padding(vertical = 10.dp)
-                                    )
-                                }
-                            }
-                        }
+                        val newItems = items.count { BillAutomation.itemRowKey(it.id) in newRows && UpcomingSchedule.nextDue(it) != null }
+                        val newDone = history.count { BillAutomation.doneRowKey(it.id) in newRows }
+                        PillToggle(
+                            options = listOf("Upcoming" to newItems, "Completed" to newDone).map { (label, new) -> if (new > 0) "$label · $new new" else label },
+                            selected = if (showCompleted) 1 else 0,
+                            onSelect = { showCompleted = it == 1 },
+                            modifier = Modifier.fillMaxWidth(),
+                            height = 42.dp
+                        )
                     }
                     item(key = "search") {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -15741,9 +14924,9 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                             val net = groupRows.sumOf { if (it.type == "INCOME") it.amount else -it.amount }
                             Surface(
                                 color = c.cardBg,
-                                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+                                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else CardShape,
                                 border = if (c.isBorderless) null else BorderStroke(1.dp, if (isOverdue) c.expense.copy(alpha = 0.55f) else c.border),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.animateItem().fillMaxWidth().animateContentSize()
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                                     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -15980,7 +15163,7 @@ private fun UpcomingRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            modifier = Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
+            modifier = Modifier.size(42.dp).clip(TileShape).background(cat.color.copy(alpha = 0.15f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(cat.icon, contentDescription = null, tint = cat.color, modifier = Modifier.size(20.dp))
@@ -16210,37 +15393,20 @@ private fun UpcomingEditorDialog(
             }
         }
     ) {
-        Surface(
-            color = c.panelBg,
-            shape = RoundedCornerShape(percent = 50),
-            border = BorderStroke(1.dp, c.border),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Row {
-                listOf("EXPENSE" to "Expense", "INCOME" to "Income").forEach { (key, label) ->
-                    val selected = type == key
-                    Text(
-                        label,
-                        color = if (selected) c.bg else c.textSecondary,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(if (selected) (if (key == "INCOME") c.income else c.expense) else Color.Transparent)
-                            .clickable {
-                                if (type != key) {
-                                    type = key
-                                    category = if (key == "INCOME") "INCOME_OTHERS" else "OTHERS"
-                                }
-                            }
-                            .padding(vertical = 9.dp)
-                    )
+        PillToggle(
+            options = listOf("Expense", "Income"),
+            selected = if (type == "INCOME") 1 else 0,
+            onSelect = { index ->
+                val picked = if (index == 1) "INCOME" else "EXPENSE"
+                if (type != picked) {
+                    type = picked
+                    category = if (picked == "INCOME") "INCOME_OTHERS" else "OTHERS"
                 }
-            }
-        }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            fontSize = 13.sp,
+            highlight = if (type == "INCOME") c.income else c.expense
+        )
         OutlinedTextField(
             value = title,
             onValueChange = { title = it },

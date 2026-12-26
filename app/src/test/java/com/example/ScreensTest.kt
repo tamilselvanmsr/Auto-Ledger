@@ -1,0 +1,131 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import android.text.format.DateFormat
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeRight
+import androidx.test.core.app.ApplicationProvider
+import com.example.ui.theme.AppColors
+import com.example.ui.theme.LocalAppColors
+import com.example.ui.theme.MyApplicationTheme
+import com.example.ui.theme.darkAppColors
+import com.example.ui.theme.goldAppColors
+import com.example.ui.theme.lightAppColors
+import com.example.viewmodel.FinanceViewModel
+import com.github.takahirom.roborazzi.ExperimentalRoborazziApi
+import com.github.takahirom.roborazzi.RobolectricDeviceQualifiers
+import com.github.takahirom.roborazzi.captureScreenRoboImage
+import java.util.Date
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+/**
+ * Opens every screen with the sample data, so a crash while drawing one fails the tests. With
+ * `recordRoborazziDebug` it also saves a picture of each to app/build/outputs/roborazzi.
+ */
+@OptIn(ExperimentalRoborazziApi::class)
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(qualifiers = RobolectricDeviceQualifiers.Pixel8, sdk = [36])
+class ScreensTest {
+
+    @get:Rule val rule = createComposeRule()
+
+    private val app: Application = ApplicationProvider.getApplicationContext()
+
+    @Before fun skipFirstRun() {
+        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().clear().putBoolean("app_launched_before", true).commit()
+    }
+
+    private fun picture(name: String) {
+        rule.waitForIdle()
+        captureScreenRoboImage("build/outputs/roborazzi/$name.png")
+    }
+
+    private fun open(colors: AppColors): FinanceViewModel {
+        val viewModel = FinanceViewModel(app)
+        rule.setContent {
+            MyApplicationTheme(darkTheme = colors.isDark) {
+                CompositionLocalProvider(LocalAppColors provides colors) { MainAppScreen(viewModel) }
+            }
+        }
+        rule.waitUntil(20_000) { viewModel.allTransactions.value.isNotEmpty() && viewModel.allAccounts.value.isNotEmpty() }
+        return viewModel
+    }
+
+    private fun openTabs(prefix: String) {
+        picture("$prefix-1-records")
+        listOf("analytics", "budgets", "account", "auto_scan").forEachIndexed { index, tab ->
+            rule.onNodeWithTag("nav_tab_$tab").performClick()
+            picture("$prefix-${index + 2}-$tab")
+        }
+    }
+
+    @Test fun `every tab opens in the dark theme`() {
+        open(darkAppColors())
+        openTabs("dark")
+    }
+
+    @Test fun `every tab opens in the light theme`() {
+        open(lightAppColors())
+        openTabs("light")
+    }
+
+    @Test fun `every tab opens in a colour theme with the flat style`() {
+        open(goldAppColors().copy(isBorderless = true))
+        openTabs("flat")
+    }
+
+    @Test fun `the selected tab follows taps and swipes`() {
+        open(darkAppColors())
+        rule.onNodeWithTag("nav_tab_dashboard").assertIsSelected()
+        rule.onNodeWithTag("nav_tab_account").performClick()
+        rule.onNodeWithTag("nav_tab_account").assertIsSelected()
+        rule.onNodeWithTag("accounts_scroll_column").performTouchInput { swipeRight() }
+        rule.onNodeWithTag("nav_tab_budgets").assertIsSelected()
+        rule.onNodeWithTag("nav_tab_dashboard").performClick()
+        rule.onNodeWithTag("nav_tab_dashboard").assertIsSelected()
+    }
+
+    @Test fun `a record shows its account and time`() {
+        val record = open(lightAppColors()).allTransactions.value.filter { it.type == "EXPENSE" }.maxBy { it.timestamp }
+        val row = rule.onNodeWithTag("transaction_item_${record.id}")
+        row.assertTextContains(record.title)
+        row.assertTextContains(record.getAccountName())
+        row.assertTextContains(DateFormat.getTimeFormat(app).format(Date(record.timestamp)))
+    }
+
+    @Test fun `Upcoming opens`() {
+        open(darkAppColors())
+        rule.onNodeWithContentDescription("Upcoming").performClick()
+        picture("dark-6-upcoming")
+    }
+
+    @Test fun `every chart on Analysis opens`() {
+        val viewModel = open(darkAppColors())
+        rule.onNodeWithTag("nav_tab_analytics").performClick()
+        listOf(2, 4).forEach { mode ->
+            viewModel.setSelectedAnalyticsModeIdx(mode)
+            picture("dark-7-chart$mode")
+        }
+    }
+
+    @Test fun `the add transaction window opens`() {
+        open(lightAppColors())
+        rule.onNodeWithTag("add_transaction_fab").performClick()
+        picture("light-6-add")
+    }
+}

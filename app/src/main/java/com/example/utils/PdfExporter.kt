@@ -13,7 +13,6 @@ import com.example.data.CustomCategory
 import com.example.data.RecurringTransaction
 import com.example.data.TransactionEntry
 import com.example.utils.computeWalletBalanceTimeline
-import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,7 +38,6 @@ object PdfExporter {
     private val C_EXP_BG   = Color.parseColor("#FFF1F2")
     private val C_EXP_ALT  = Color.parseColor("#FFE4E6")
     private val C_TRACK    = Color.parseColor("#E2E8F0")
-    private val C_ROW_ALT  = Color.parseColor("#F1F5F9")
     private val C_TEXT     = Color.parseColor("#0F172A")
     private val C_MUTED    = Color.parseColor("#64748B")
     private val C_WHITE    = Color.WHITE
@@ -49,20 +47,6 @@ object PdfExporter {
     // [fmtAmt] reads this so every amount in the PDF (cards, tables, summaries) matches the
     // in-app Indian/Global grouping and decimal-places settings instead of a hardcoded format.
     private var amtFormat = amountDecimalFormat(2, false)
-
-    fun exportToPdfBytes(
-        transactions: List<TransactionEntry>,
-        accounts: List<Account>,
-        customCategories: List<CustomCategory>,
-        decimals: Int = 2,
-        indianFormat: Boolean = false,
-        upcoming: List<RecurringTransaction> = emptyList(),
-        upcomingDone: List<UpcomingDoneEntry> = emptyList()
-    ): ByteArray {
-        val output = ByteArrayOutputStream()
-        exportToPdf(output, transactions, accounts, customCategories, decimals, indianFormat, upcoming, upcomingDone)
-        return output.toByteArray()
-    }
 
     fun exportToPdf(
         output: OutputStream,

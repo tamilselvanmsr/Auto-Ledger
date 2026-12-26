@@ -2,7 +2,6 @@ package com.example.utils
 
 import android.util.Log
 import com.example.data.ExpenseCategory
-import com.example.data.TransactionEntry
 import java.util.regex.Pattern
 
 data class SmsParsingResult(

@@ -1,7 +1,6 @@
 package com.example
 
 import com.example.data.TransactionEntry
-import com.example.utils.SmsFilterUtility
 import com.example.utils.SmsParser
 import com.example.utils.isDuplicateImportedTransaction
 import org.junit.Assert.*

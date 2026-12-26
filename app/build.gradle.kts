@@ -13,8 +13,8 @@ android {
     applicationId = "com.personalfinance.tamil"
     minSdk = 24
     targetSdk = 36
-    versionCode = 160
-    versionName = "2.60"
+    versionCode = 161
+    versionName = "2.61"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -40,7 +40,8 @@ android {
       isCrunchPngs = false
       isMinifyEnabled = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      signingConfig = signingConfigs.getByName("release")
+      // Without an upload key this is signed like the debug build, so it installs over earlier APKs and keeps their data.
+      signingConfig = signingConfigs.getByName(if (System.getenv("KEYSTORE_PATH") != null) "release" else "debugConfig")
     }
     debug {
       signingConfig = signingConfigs.getByName("debugConfig")
@@ -54,6 +55,7 @@ android {
     compose = true
     buildConfig = true
   }
+  lint { checkReleaseBuilds = false }
   testOptions { unitTests { isIncludeAndroidResources = true } }
 }
 

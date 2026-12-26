@@ -8,10 +8,6 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 
-enum class TransactionType {
-    EXPENSE, INCOME
-}
-
 /**
  * Built-in categories.
  *

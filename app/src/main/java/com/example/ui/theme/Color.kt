@@ -150,22 +150,6 @@ fun forestAppColors() = AppColors(
 )
 
 // ── Theme 4: Sunset — warm cream, vivid tangerine, colored surfaces ───────────
-fun sunsetAppColors() = AppColors(
-    bg            = Color(0xFFFFF8EF),
-    surface       = Color(0xFFFFE4C4),  // distinctly warm tan surface
-    surfaceVariant = Color(0xFFFFD8A0),
-    border        = Color(0xFFD4A055),
-    borderStrong  = Color(0xFFB87C30),
-    text          = Color(0xFF2D1B00),
-    textSecondary = Color(0xFF7A4511),
-    textTertiary  = Color(0xFFBF7B45),
-    divider       = Color(0xFFEDC990),
-    accent        = Color(0xFFD35400),
-    accentDim     = Color(0x20D35400),
-    income        = Color(0xFF27AE60),
-    expense       = Color(0xFFC0392B),
-    isDark        = false
-)
 
 // ── Theme 5: Gold ──────────────────────────────────────────────────────────
 fun goldAppColors() = AppColors(
