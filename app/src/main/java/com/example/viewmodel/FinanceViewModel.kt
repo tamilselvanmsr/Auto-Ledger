@@ -1569,7 +1569,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
             while (history.any { it.id == entryId }) entryId++
             val entry = UpcomingDoneEntry(
                 id = entryId, itemId = item.id, title = item.title, amount = item.amount, type = item.type,
-                category = item.category, frequency = item.frequency, dueDate = due, doneAt = System.currentTimeMillis()
+                category = item.category, frequency = item.frequency, dueDate = due, doneAt = System.currentTimeMillis(), note = item.note
             )
             saveUpcomingHistory(listOf(entry) + history)
             playScanCompleteSound()
@@ -1606,7 +1606,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    // In-app reminder for overdue Upcoming items, shown each time the app is opened fresh (see
+    // In-app reminder for overdue Upcoming items and credit card bills due soon, shown each time the app is opened fresh (see
     // MainActivity.onCreate); coming back to it from the background, e.g. after switching apps,
     // doesn't show it again.
     private val _overduePrompt = MutableStateFlow<List<RecurringTransaction>>(emptyList())
@@ -1619,11 +1619,7 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
 
     fun showOverduePromptOnLaunch() {
         viewModelScope.launch {
-            val todayStart = UpcomingSchedule.startOfDay(System.currentTimeMillis())
-            val overdue = repository.getAllRecurringTransactionsSync()
-                .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.takeIf { !item.autoLog && it < todayStart }?.let { item to it } }
-                .sortedBy { it.second }
-                .map { it.first }
+            val overdue = UpcomingReminders.launchPrompt(repository.getAllRecurringTransactionsSync(), System.currentTimeMillis())
             if (overdue.isNotEmpty()) {
                 overduePromptAnnounced = false
                 _overduePrompt.value = overdue
@@ -2464,17 +2460,12 @@ class FinanceViewModel(application: Application) : AndroidViewModel(application)
         return false
     }
 
-    /** Tells the user what BillAutomation changed: one entry each, or a single list after a big scan. */
+    /** Tells the user what BillAutomation changed, with one notification for each bill. */
     private suspend fun reportUpcomingChanges(result: com.example.utils.BillAutomationResult) {
         val messages = result.messages
         if (messages.isEmpty()) return
-        if (messages.size <= 3) {
-            messages.forEach { (title, message) -> addNotification(title, message) }
-        } else {
-            val more = if (messages.size > 15) "\n…and ${messages.size - 15} more" else ""
-            addNotification("Bills updated from SMS", messages.take(15).joinToString("\n") { (title, message) -> "$title: $message" } + more)
-        }
-        _toastMessage.emit(if (messages.size == 1) "${messages[0].first}: ${messages[0].second}" else "${messages.size} bill updates. See Notifications.")
+        messages.forEach { (title, message) -> addNotification(title, message) }
+        _toastMessage.emit(if (messages.size == 1) "${messages[0].first}: ${messages[0].second.replace("\n", ", ")}" else "${messages.size} bill updates. See Notifications.")
     }
 
     // ── Skipped SMS (payment-like messages the import left out) ───────────────

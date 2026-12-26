@@ -82,7 +82,7 @@ class SmsReceiver : BroadcastReceiver() {
         val result = BillAutomation.process(context, dao, listOf(sms), since = timestampMillis - 4 * 24 * 60 * 60 * 1000L)
         result.messages.forEach { (title, message) -> appendPersistedNotification(context, title, message) }
         result.messages.lastOrNull()?.let { (title, message) ->
-            withContext(Dispatchers.Main) { Toast.makeText(context, "$title: $message", Toast.LENGTH_LONG).show() }
+            withContext(Dispatchers.Main) { Toast.makeText(context, "$title: ${message.replace("\n", ", ")}", Toast.LENGTH_LONG).show() }
         }
     }
 

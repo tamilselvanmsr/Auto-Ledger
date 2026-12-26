@@ -47,6 +47,12 @@ data class UpcomingReminder(
  */
 object UpcomingReminders {
     const val LEAD_DAYS = 3
+
+    /** Credit card bills are shown when the app opens from this many days before they're due... */
+    const val CARD_LEAD_DAYS = 7
+
+    /** ...because a card payment can take this long to reach the card. */
+    const val CARD_SETTLE_DAYS = 3
     // "_v2" because Android keeps a channel's importance once it exists: the first one was DEFAULT
     // (no pop-up, no vibration), so it's replaced the same way Budget Alerts and Backup Status were.
     internal const val CHANNEL_ID = "upcoming_reminders_v2"
@@ -68,6 +74,15 @@ object UpcomingReminders {
             if (days > LEAD_DAYS) null else reminderFor(item, due, days, now, amountFormat)
         }.sortedBy { it.daysUntilDue }
     }
+
+    /** What to remind about when the app opens: overdue items and credit card bills due soon, earliest first. */
+    fun launchPrompt(items: List<RecurringTransaction>, now: Long): List<RecurringTransaction> = items.filter { !it.autoLog }
+        .mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { item to it } }
+        .filter { (item, due) ->
+            val days = UpcomingSchedule.daysUntil(due, now)
+            days < 0 || (days <= CARD_LEAD_DAYS && BillMatcher.isCardBill(item))
+        }
+        .sortedBy { it.second }.map { it.first }
 
     private fun reminderFor(item: RecurringTransaction, due: Long, days: Int, now: Long, fmt: DecimalFormat): UpcomingReminder {
         val income = item.type == "INCOME"

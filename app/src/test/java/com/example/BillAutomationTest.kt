@@ -16,6 +16,7 @@ import com.example.utils.IncomingSms
 import com.example.utils.SkippedSms
 import com.example.utils.SmsBillKeys
 import com.example.utils.SmsParser
+import com.example.utils.UpcomingReminders
 import com.example.utils.UpcomingSchedule
 import com.example.utils.isDuplicateImportedTransaction
 import kotlinx.coroutines.runBlocking
@@ -195,7 +196,30 @@ class BillAutomationTest {
         val paid = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
         BillAutomation.process(app, dao, listOf(paid), since, time(2026, 12, 26), manualScan = true)
         assertNull(UpcomingSchedule.nextDue(dao.getAllRecurringTransactionsSync().single()))
-        assertEquals("what was really paid", 487.64, history().single().amount, 0.001)
+        val entry = history().single()
+        assertEquals("what was really paid", 487.64, entry.amount, 0.001)
+        assertEquals(587.64, entry.billedAmount!!, 0.001)
+        assertEquals("Paid ₹487.64 for a bill of ₹587.64 (₹100.00 less)",
+            UpcomingSchedule.amountDifferenceNote(entry.amount, entry.billedAmount!!, false, java.text.DecimalFormat("₹0.00")))
+        assertNull(UpcomingSchedule.amountDifferenceNote(587.64, 587.64, false, java.text.DecimalFormat("₹0.00")))
+    }
+
+    @Test fun `a completed bill keeps its note`() = withDao { dao ->
+        dao.insertRecurringTransaction(planned("Airtel Black", 487.64, time(2026, 12, 13)).copy(note = "Home connection"))
+        val paid = IncomingSms(airtelBody, "AD-AIRBIL-S", time(2026, 12, 6, 9), parsed = false)
+        val result = BillAutomation.process(app, dao, listOf(paid), since, time(2026, 12, 10))
+        assertEquals("Home connection", history().single().note)
+        assertEquals(2, result.messages.single().second.lines().size)
+    }
+
+    @Test fun `card bills are shown on opening from 7 days before, other bills only once overdue`() {
+        val today = time(2026, 12, 20, 15)
+        val overdue = planned("House Rent", 100.0, time(2026, 12, 19))
+        val card = planned("HDFC card", 100.0, time(2026, 12, 27))
+        val fromSms = planned("SBI bill", 100.0, time(2026, 12, 25)).copy(note = "From SMS, Card ending 1234")
+        val later = planned("ICICI Credit Card", 100.0, time(2026, 12, 28))
+        val others = listOf(planned("BESCOM bill", 100.0, time(2026, 12, 21)), planned("Gift card", 100.0, time(2026, 12, 21)), mandateItem())
+        assertEquals(listOf(overdue, fromSms, card), UpcomingReminders.launchPrompt(others + later + card + fromSms + overdue, today))
     }
 
     @Test fun `an exact payment takes the bill before a nearly equal one`() = withDao { dao ->

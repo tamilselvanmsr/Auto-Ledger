@@ -33,6 +33,13 @@ object BillMatcher {
     fun billedCardOf(item: RecurringTransaction): String? =
         if (item.note?.startsWith(SMS_BILL_NOTE) == true) CARD_NOTE_REGEX.find(item.note)?.groupValues?.get(1) else null
 
+    private val CARD_TITLE_REGEX = Regex("\\b(?:cards?|cc)\\b", RegexOption.IGNORE_CASE)
+    private val OTHER_CARD_REGEX = Regex("\\b(?:gift|debit|sim|metro|travel)\\b", RegexOption.IGNORE_CASE)
+
+    /** A credit card's bill: one from SMS, or one added by hand with a name such as "HDFC card" or "SBI CC". */
+    fun isCardBill(item: RecurringTransaction): Boolean = item.type == "EXPENSE" &&
+        (billedCardOf(item) != null || (CARD_TITLE_REGEX.containsMatchIn(item.title) && !OTHER_CARD_REGEX.containsMatchIn(item.title)))
+
     /** Whether [item] was added from a bill or e-mandate SMS. */
     fun isFromSms(item: RecurringTransaction): Boolean = isSmsBill(item) || hubIdOf(item) != null
 

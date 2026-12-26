@@ -63,6 +63,7 @@ object BillAutomation {
     const val EXTRA_DUE = "due"
     const val EXTRA_TX = "tx"
     const val EXTRA_TX_TIME = "txTime"
+    const val EXTRA_TX_AMOUNT = "txAmount"
 
     private val lock = Mutex()
 
@@ -119,7 +120,7 @@ object BillAutomation {
             if (mentionsMandate && MandateImport.parse(sms.body, sms.sender, sms.timestamp) != null) {
                 MandateImport.importIfMandate(context, dao, sms.body, sms.sender, sms.timestamp)?.let {
                     markNew(context, itemRowKey(it.id))
-                    result.messages += "Added to Upcoming" to "${it.title}: ${money(it.amount)}, from its e-mandate SMS."
+                    result.messages += "Added to Upcoming" to "${it.title}\n${money(it.amount)}, from its e-mandate SMS"
                 }
                 continue
             }
@@ -170,7 +171,7 @@ object BillAutomation {
             if (UpcomingSchedule.nextDue(same) != null && !BillMatcher.sameAmount(same.amount, bill.amount)) {
                 dao.updateRecurringTransaction(same.copy(amount = bill.amount))
                 markNew(context, itemRowKey(same.id))
-                result.messages += "Bill updated" to "${same.title}: now ${money(bill.amount)}, due ${day(same.startDate)}."
+                result.messages += "Bill updated" to "${same.title}\nNow ${money(bill.amount)}, due ${day(same.startDate)}"
             }
             return
         }
@@ -193,7 +194,7 @@ object BillAutomation {
         )
         SmsBillKeys.link(context, key, itemId)
         markNew(context, itemRowKey(itemId.toInt()))
-        result.messages += "Added to Upcoming" to "${bill.title}: ${money(bill.amount)}, due ${day(bill.dueDate)}."
+        result.messages += "Added to Upcoming" to "${bill.title}\n${money(bill.amount)}, due ${day(bill.dueDate)}"
     }
 
     private suspend fun applyDebitNotice(context: Context, dao: FinanceDao, notice: DebitNotice, result: BillAutomationResult, now: Long) {
@@ -215,7 +216,7 @@ object BillAutomation {
         )
         UpcomingReminders.cancel(context, item.id)
         markNew(context, itemRowKey(item.id))
-        result.messages += "Bill updated" to "${item.title}: ${money(notice.amount)} will be debited on ${day(notice.date)}."
+        result.messages += "Bill updated" to "${item.title}\n${money(notice.amount)} will be debited on ${day(notice.date)}"
     }
 
     private suspend fun removeCancelledMandate(context: Context, dao: FinanceDao, sms: IncomingSms, result: BillAutomationResult, now: Long) {
@@ -226,7 +227,7 @@ object BillAutomation {
         if (item != null) {
             dao.deleteRecurringTransactionById(item.id)
             UpcomingReminders.cancel(context, item.id)
-            result.messages += "Removed from Upcoming" to "${item.title}: its e-mandate was cancelled."
+            result.messages += "Removed from Upcoming" to "${item.title}\nIts e-mandate was cancelled"
         } else if (hubId == null && items.isNotEmpty() && now - sms.timestamp < BillMatcher.DAY_MS) {
             result.messages += "E-mandate cancelled" to "The SMS doesn't say which one. If its bill is in Upcoming, delete it there."
         }
@@ -256,7 +257,7 @@ object BillAutomation {
                 val debit = BillMatcher.debitBehindCardPayment(income, cards.getValue(card).lastFour, nearby, cards.keys) ?: return@forEach
                 dao.replaceWithTransfer(BillMatcher.asCardTransfer(debit, income), income.id)
                 nearby.remove(debit)
-                result.messages += "Card payment merged" to "${money(debit.amount)} from ${debit.getAccountName()} to $card is now one transfer."
+                result.messages += "Card payment merged" to "${debit.getAccountName()} to $card\n${money(debit.amount)} is now one transfer"
             }
     }
 
@@ -285,9 +286,9 @@ object BillAutomation {
             claims.groupBy { BillMatcher.txKey(it.third) }.values.forEach { rivals ->
                 val (item, due, tx) = rivals.minBy { it.second }
                 if (rivals.size == 1) {
-                    markPaid(context, dao, item, due, BillMatcher.txKey(tx), tx.timestamp)
+                    markPaid(context, dao, item, due, BillMatcher.txKey(tx), tx.timestamp, tx.amount)
                     result.messages += (if (item.type == "INCOME") "Marked as received" else "Marked as paid") to
-                        "${item.title}: ${money(tx.amount)}, due ${day(due)}. You can undo it under Completed in Upcoming."
+                        paidText(item, due, tx.amount)
                     marked = true
                 } else {
                     ask(context, item, due, evidenceOf(tx), now, askDays)
@@ -295,6 +296,11 @@ object BillAutomation {
             }
             if (!marked) return
         }
+    }
+
+    private fun paidText(item: RecurringTransaction, due: Long, paid: Double): String {
+        val billed = if (BillMatcher.sameAmount(paid, item.amount)) "" else " of ${money(item.amount)}"
+        return "${item.title}\n${money(paid)}$billed, due ${day(due)}"
     }
 
     private fun evidenceOf(tx: TransactionEntry) = Evidence(BillMatcher.txKey(tx), tx.amount, tx.timestamp)
@@ -323,8 +329,7 @@ object BillAutomation {
             if (paid.size == 1) {
                 val amount = if (exact.isEmpty()) BillMatcher.nearAmount(payment, item) ?: item.amount else item.amount
                 markPaid(context, dao, item, due, key, sms.timestamp, amount)
-                val paidText = if (exact.isEmpty()) "${money(amount)} paid for a bill of ${money(item.amount)}" else money(amount)
-                result.messages += "Marked as paid" to "${item.title}: $paidText, due ${day(due)}. You can undo it under Completed in Upcoming."
+                result.messages += "Marked as paid" to paidText(item, due, amount)
             } else {
                 ask(context, item, due, Evidence(key, payment.amounts.first(), sms.timestamp), now, askDays)
             }
@@ -349,7 +354,8 @@ object BillAutomation {
         while (history.any { it.id == entryId }) entryId++
         val entry = UpcomingDoneEntry(
             id = entryId, itemId = item.id, title = item.title, amount = amount, type = item.type, category = item.category,
-            frequency = item.frequency, dueDate = due, doneAt = paidAt, paidBy = txKey
+            frequency = item.frequency, dueDate = due, doneAt = paidAt, paidBy = txKey,
+            note = item.note, billedAmount = item.amount
         )
         val updated = (history + entry).sortedByDescending { it.doneAt }.take(UpcomingSchedule.HISTORY_LIMIT)
         prefs(context).edit().putString(UpcomingSchedule.HISTORY_PREF_KEY, UpcomingSchedule.historyToJson(updated)).apply()
@@ -371,7 +377,8 @@ object BillAutomation {
             fun action(name: String, code: Int) = PendingIntent.getBroadcast(
                 context, item.id * 2 + code,
                 Intent(context, BillActionReceiver::class.java).setAction(name)
-                    .putExtra(EXTRA_ITEM, item.id).putExtra(EXTRA_DUE, due).putExtra(EXTRA_TX, payment.key).putExtra(EXTRA_TX_TIME, payment.timestamp),
+                    .putExtra(EXTRA_ITEM, item.id).putExtra(EXTRA_DUE, due).putExtra(EXTRA_TX, payment.key).putExtra(EXTRA_TX_TIME, payment.timestamp)
+                    .putExtra(EXTRA_TX_AMOUNT, payment.amount),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val text = "A payment of ${money(payment.amount)} was made on ${day(payment.timestamp)}. " +
@@ -404,7 +411,8 @@ object BillAutomation {
         // Nothing to do if it was marked, edited or deleted in the meantime.
         val item = dao.getAllRecurringTransactionsSync().firstOrNull { it.id == itemId && UpcomingSchedule.nextDue(it) == due } ?: return@withLock
         if (intent.action == ACTION_PAID) {
-            markPaid(context, dao, item, due, txKey, intent.getLongExtra(EXTRA_TX_TIME, System.currentTimeMillis()))
+            val paidAt = intent.getLongExtra(EXTRA_TX_TIME, System.currentTimeMillis())
+            markPaid(context, dao, item, due, txKey, paidAt, intent.getDoubleExtra(EXTRA_TX_AMOUNT, item.amount))
         } else {
             addToSet(context, NOT_THIS, matchKey(item.title, due, txKey))
         }

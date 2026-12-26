@@ -119,6 +119,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.*
 import com.example.utils.BillAutomation
 import com.example.utils.UpcomingDoneEntry
+import com.example.utils.UpcomingReminders
 import com.example.utils.UpcomingSchedule
 import com.example.utils.budgetPace
 import com.example.ui.theme.MyApplicationTheme
@@ -13017,6 +13018,9 @@ private fun WalletIconGlyph(iconKey: String?, fallback: androidx.compose.ui.grap
 private fun notificationIconFor(title: String): Pair<androidx.compose.ui.graphics.vector.ImageVector, Color> {
     val t = title.lowercase()
     return when {
+        // First, because these titles can also say "SMS" or "card".
+        t.contains("bill") || t.contains("upcoming") || t.contains("mandate") || t.contains("card payment") ||
+            t == "marked as paid" || t == "marked as received" -> Icons.AutoMirrored.Filled.ReceiptLong to Color(0xFFD81B60)
         t.contains("category") -> Icons.Default.Category to Color(0xFF9C27B0)
         t.contains("balance") -> Icons.Default.AccountBalanceWallet to Color(0xFF0EA5E9)
         t.contains("budget") -> Icons.Default.PieChart to Color(0xFFFF9800)
@@ -13024,7 +13028,7 @@ private fun notificationIconFor(title: String): Pair<androidx.compose.ui.graphic
         t.contains("account") -> Icons.Default.AccountBalance to Color(0xFF3B82F6)
         t.contains("transfer") -> Icons.Default.SwapHoriz to Color(0xFF7E57C2)
         t.contains("delet") -> Icons.Default.Delete to Color(0xFFE53935)
-        else -> Icons.Default.Notifications to Color(0xFF607D8B)
+        else -> Icons.Default.Notifications to Color(0xFFF9A825)
     }
 }
 
@@ -15847,7 +15851,12 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
     actionEntry?.let { entry ->
         val cat = CategoryResolver.resolve(entry.category, customCats)
         val isIncome = entry.type == "INCOME"
-        val canUndo = UpcomingSchedule.undoableItem(entry, items) != null
+        val ownItem = UpcomingSchedule.undoableItem(entry, items)
+        val canUndo = ownItem != null
+        // Entries from before v2.60 don't hold the note and the billed amount, but their item may still have them.
+        val note = entry.note ?: ownItem?.note
+        val billed = if (entry.paidBy != null) entry.billedAmount ?: ownItem?.amount else null
+        val amountNote = billed?.let { UpcomingSchedule.amountDifferenceNote(entry.amount, it, isIncome, amountDecimalFormat(2, indianFormat)) }
         ModernDialogFrame(title = entry.title, icon = cat.icon, iconColor = cat.color, onDismiss = { actionEntry = null }) {
             AmountText(
                 (if (isIncome) "+" else "-") + decFormat.format(entry.amount),
@@ -15860,6 +15869,8 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                 fontSize = 12.sp,
                 color = c.textSecondary
             )
+            amountNote?.let { Text(it, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.text) }
+            note?.let { Text(it, fontSize = 12.sp, color = c.textTertiary) }
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 if (canUndo) {
                     Button(
@@ -16041,7 +16052,7 @@ private fun UpcomingRow(
     }
 }
 
-/** Once-a-day in-app reminder listing Upcoming items that are past their date and not marked done. */
+/** In-app reminder listing Upcoming items that are past their date, and credit card bills to pay in the next few days. */
 @Composable
 private fun OverdueReminderDialog(
     viewModel: FinanceViewModel,
@@ -16056,11 +16067,16 @@ private fun OverdueReminderDialog(
     val decFormat = remember(decimals, indianFormat) { amountDecimalFormat(decimals, indianFormat) }
     val todayStart = remember { UpcomingSchedule.startOfDay(System.currentTimeMillis()) }
     val rows = remember(items) { items.mapNotNull { item -> UpcomingSchedule.nextDue(item)?.let { item to it } } }
+    val (overdue, cardBills) = rows.partition { (_, due) -> due < todayStart }
     val maxRows = 5
     ModernDialogFrame(
-        title = if (rows.size == 1) "1 overdue item" else "${rows.size} overdue items",
-        icon = Icons.Default.Event,
-        iconColor = c.expense,
+        title = when {
+            cardBills.isEmpty() -> if (rows.size == 1) "1 overdue item" else "${rows.size} overdue items"
+            overdue.isEmpty() -> if (rows.size == 1) "1 card bill to pay" else "${rows.size} card bills to pay"
+            else -> "${rows.size} bills need attention"
+        },
+        icon = if (overdue.isEmpty()) Icons.Default.CreditCard else Icons.Default.Event,
+        iconColor = if (overdue.isEmpty()) c.accent else c.expense,
         onDismiss = onLater,
         actions = {
             Spacer(Modifier.weight(1f))
@@ -16080,13 +16096,32 @@ private fun OverdueReminderDialog(
             }
         }
     ) {
-        Text("These are past their date and not marked as paid or received yet.", fontSize = 13.sp, color = c.textSecondary)
+        if (overdue.isNotEmpty()) {
+            Text("These are past their date and not marked as paid or received yet.", fontSize = 13.sp, color = c.textSecondary)
+        }
+        if (cardBills.isNotEmpty()) {
+            Text(
+                "Pay card bills at least ${UpcomingReminders.CARD_SETTLE_DAYS} days early, so the payment reaches the card by the due date.",
+                fontSize = 13.sp,
+                color = c.textSecondary
+            )
+        }
         Column {
-            rows.take(maxRows).forEach { (item, due) ->
+            (overdue.take(maxRows) + cardBills.take(maxRows)).forEach { (item, due) ->
                 val isIncome = item.type == "INCOME"
                 val cat = CategoryResolver.resolve(item.category, customCats)
                 // Rounded so a 23 or 25 hour daylight-saving day still counts as one day.
                 val daysAgo = ((todayStart - UpcomingSchedule.startOfDay(due)) / 86_400_000.0).roundToInt().coerceAtLeast(1)
+                val daysLeft = UpcomingSchedule.daysUntil(due, todayStart)
+                val dueText = when {
+                    daysLeft < 0 -> "${if (isIncome) "Expected" else "Due"} ${upcomingDayLabel(due)}, " +
+                        (if (daysAgo == 1) "1 day ago" else "$daysAgo days ago")
+                    daysLeft <= UpcomingReminders.CARD_SETTLE_DAYS -> "${UpcomingSchedule.statusLabel(item.type, daysLeft)}, pay now"
+                    else -> {
+                        val payBy = Calendar.getInstance().apply { timeInMillis = due; add(Calendar.DAY_OF_YEAR, -UpcomingReminders.CARD_SETTLE_DAYS) }
+                        "${UpcomingSchedule.statusLabel(item.type, daysLeft)}, pay by ${upcomingDayLabel(payBy.timeInMillis)}"
+                    }
+                }
                 Row(modifier = Modifier.fillMaxWidth().padding(vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)).background(cat.color.copy(alpha = 0.15f)),
@@ -16098,10 +16133,9 @@ private fun OverdueReminderDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(item.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = c.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "${if (isIncome) "Expected" else "Due"} ${upcomingDayLabel(due)}, " +
-                                (if (daysAgo == 1) "1 day ago" else "$daysAgo days ago"),
+                            dueText,
                             fontSize = 11.sp,
-                            color = c.expense
+                            color = if (daysLeft <= UpcomingReminders.CARD_SETTLE_DAYS) c.expense else c.textSecondary
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -16115,8 +16149,9 @@ private fun OverdueReminderDialog(
                 }
             }
         }
-        if (rows.size > maxRows) {
-            Text("And ${rows.size - maxRows} more.", fontSize = 12.sp, color = c.textTertiary)
+        val hidden = rows.size - minOf(overdue.size, maxRows) - minOf(cardBills.size, maxRows)
+        if (hidden > 0) {
+            Text("And $hidden more.", fontSize = 12.sp, color = c.textTertiary)
         }
     }
 }

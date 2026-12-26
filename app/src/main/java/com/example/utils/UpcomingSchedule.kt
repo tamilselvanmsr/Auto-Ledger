@@ -1,7 +1,9 @@
 package com.example.utils
 
 import com.example.data.RecurringTransaction
+import java.text.DecimalFormat
 import java.util.Calendar
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -70,6 +72,15 @@ object UpcomingSchedule {
         val sameTitle = items.filter { !it.autoLog && it.title == entry.title }
         sameTitle.firstOrNull { it.id == entry.itemId }?.let { own -> return own.takeIf { it.lastExecutedDate == entry.dueDate } }
         return sameTitle.firstOrNull { it.type == entry.type && it.lastExecutedDate == entry.dueDate }
+    }
+
+    /** "Paid ₹487.64 for a bill of ₹587.64 (₹100.00 less)", or null when [paid] is what was billed. */
+    fun amountDifferenceNote(paid: Double, billed: Double, income: Boolean, fmt: DecimalFormat): String? {
+        val difference = paid - billed
+        if (abs(difference) < 0.01) return null
+        val change = "${fmt.format(abs(difference))} ${if (difference < 0) "less" else "more"}"
+        return if (income) "Received ${fmt.format(paid)} instead of ${fmt.format(billed)} ($change)"
+        else "Paid ${fmt.format(paid)} for a bill of ${fmt.format(billed)} ($change)"
     }
 
     /** Start of the local day containing [millis] — due dates are stored as whole days. */
@@ -151,7 +162,9 @@ object UpcomingSchedule {
                 frequency = o.optString("frequency", ONCE),
                 dueDate = o.optLong("dueDate"),
                 doneAt = o.optLong("doneAt"),
-                paidBy = if (o.isNull("paidBy")) null else o.optString("paidBy").ifBlank { null }
+                paidBy = if (o.isNull("paidBy")) null else o.optString("paidBy").ifBlank { null },
+                note = if (o.isNull("note")) null else o.optString("note").ifBlank { null },
+                billedAmount = if (o.isNull("billedAmount")) null else o.optDouble("billedAmount").takeIf { it > 0.0 }
             )
         }
     } catch (e: Exception) {
@@ -165,6 +178,8 @@ object UpcomingSchedule {
                 put("type", e.type); put("category", e.category); put("frequency", e.frequency)
                 put("dueDate", e.dueDate); put("doneAt", e.doneAt)
                 e.paidBy?.let { put("paidBy", it) }
+                e.note?.let { put("note", it) }
+                e.billedAmount?.let { put("billedAmount", it) }
             })
         }
     }.toString()
@@ -182,5 +197,7 @@ data class UpcomingDoneEntry(
     val frequency: String,
     val dueDate: Long,
     val doneAt: Long,
-    val paidBy: String? = null // the payment that settled it (BillMatcher.txKey) when it was marked from an SMS
+    val paidBy: String? = null, // the payment that settled it (BillMatcher.txKey) when it was marked from an SMS
+    val note: String? = null, // the item's note at that time
+    val billedAmount: Double? = null // what the item asked for, when marked from an SMS; [amount] is what was paid
 )
