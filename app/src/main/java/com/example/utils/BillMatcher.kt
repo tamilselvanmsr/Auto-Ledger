@@ -16,6 +16,9 @@ object BillMatcher {
     private const val WEEKLY_DAYS = 3
     private const val NAMED_DAYS_BEFORE = 15
 
+    /** Due dates this close together are the same bill: each app that sends it may count a little differently. */
+    const val SAME_BILL_DAYS = 3
+
     /** How far a named bill's payment may be from the billed amount: a discount, cashback or a late fee. */
     private const val NEAR_AMOUNT = 0.20
     private const val CARD_PAYMENT_TITLE = "Credit Card Payment"
@@ -33,6 +36,11 @@ object BillMatcher {
     fun billedCardOf(item: RecurringTransaction): String? =
         if (item.note?.startsWith(SMS_BILL_NOTE) == true) CARD_NOTE_REGEX.find(item.note)?.groupValues?.get(1) else null
 
+    /** Payment apps, gateways and bare transfers: a payment to one of them doesn't say whose bill it was. */
+    private val PAYMENT_APP_REGEX = Regex(
+        "\\b(?:paytm|phone\\s?pe|g\\s?pay|google\\s?pay|amazon\\s?pay|bhim|cred|bbps|bill\\s?desk|razorpay|payu|cashfree|cc\\s?avenue|juspay|mobikwik|" +
+            "freecharge|tata\\s?neu|merchant store|upi|imps|neft)\\b", RegexOption.IGNORE_CASE
+    )
     private val CARD_TITLE_REGEX = Regex("\\b(?:cards?|cc)\\b", RegexOption.IGNORE_CASE)
     private val OTHER_CARD_REGEX = Regex("\\b(?:gift|debit|sim|metro|travel)\\b", RegexOption.IGNORE_CASE)
 
@@ -81,6 +89,40 @@ object BillMatcher {
         }
     }
 
+    /**
+     * Whether [tx] paid [item]'s occurrence due on [due], going by the amount alone. A bill paid by UPI or in an app often
+     * names only "ecom@axisb". The exact amount with paise settles it; a round amount, or another name, has to be asked about.
+     */
+    fun paidByAmount(tx: TransactionEntry, item: RecurringTransaction, due: Long): Answer {
+        if (tx.type != "EXPENSE" || item.type != "EXPENSE" || !sameAmount(tx.amount, item.amount)) return Answer.NO
+        if (billedCardOf(item) != null || hubIdOf(item) != null || !isInPeriod(item, due, tx.timestamp)) return Answer.NO
+        val nobodyElse = '@' in tx.title || PAYMENT_APP_REGEX.containsMatchIn(tx.title) || billerWords(tx.title).any { it in billerWords(item.title) }
+        val hasPaise = !sameAmount(tx.amount, Math.rint(tx.amount))
+        return if (nobodyElse && hasPaise) Answer.PAID else if (nobodyElse || hasPaise) Answer.ASK else Answer.NO
+    }
+
+    /** Whether a payment at [timestamp] is in time for [item]'s occurrence due on [due], and not for the one before or after. */
+    private fun isInPeriod(item: RecurringTransaction, due: Long, timestamp: Long): Boolean {
+        val days = UpcomingSchedule.daysUntil(due, timestamp)
+        return when {
+            item.frequency == "WEEKLY" -> abs(days) <= WEEKLY_DAYS
+            isSmsBill(item) -> days in -DAYS_AFTER_DUE..CARD_DAYS_BEFORE
+            else -> days in -DAYS_AFTER_DUE..NAMED_DAYS_BEFORE
+        }
+    }
+
+    /** Whether [bill], just read from its SMS, is [item], which the user added by hand. A repeating one may have it paid already. */
+    fun isAddedByHand(item: RecurringTransaction, bill: BillSms): Boolean {
+        if (bill.isCard || item.autoLog || item.type != "EXPENSE" || isFromSms(item)) return false
+        val own = billerWords(item.title)
+        val billed = billerWords(bill.title)
+        if (own.isEmpty() || billed.isEmpty()) return false
+        // "Airtel" may be another bill than "Airtel Broadband", unless the amount is the same too.
+        if (own != billed && !(sameAmount(item.amount, bill.amount) && (own.containsAll(billed) || billed.containsAll(own)))) return false
+        return listOfNotNull(UpcomingSchedule.nextDue(item), item.lastExecutedDate.takeIf { it > 0L })
+            .any { abs(UpcomingSchedule.daysUntil(it, bill.dueDate)) <= SAME_BILL_DAYS }
+    }
+
     private fun isSmsBill(item: RecurringTransaction) = item.note?.startsWith(SMS_BILL_NOTE) == true
 
     /** NEAR = paid too, but not exactly the billed amount. */
@@ -89,7 +131,6 @@ object BillMatcher {
     /** Whether the biller's confirmation [payment], received at [timestamp], settles [item]'s occurrence due on [due]. */
     fun confirms(payment: PaymentConfirmation, timestamp: Long, item: RecurringTransaction, due: Long): Answer {
         if (item.type != "EXPENSE") return Answer.NO
-        val days = UpcomingSchedule.daysUntil(due, timestamp)
         val sameAmount = payment.amounts.any { sameAmount(it, item.amount) }
         val card = billedCardOf(item)
         if (payment.isCardPayment) {
@@ -99,14 +140,9 @@ object BillMatcher {
             return if (sameAmount) Answer.PAID else Answer.ASK
         }
         if (card != null) return Answer.NO
-        val inPeriod = when {
-            item.frequency == "WEEKLY" -> abs(days) <= WEEKLY_DAYS
-            isSmsBill(item) -> days in -DAYS_AFTER_DUE..CARD_DAYS_BEFORE
-            else -> days in -DAYS_AFTER_DUE..NAMED_DAYS_BEFORE
-        }
-        if (!inPeriod) return Answer.NO
+        if (!isInPeriod(item, due, timestamp)) return Answer.NO
         // "BESCOM bill" and "Airtel Black" have to be named in the SMS, as whole words.
-        val name = words(item.title).filter { it.length >= 3 && it !in GENERIC_WORDS }
+        val name = billerWords(item.title)
         val named = name.count { it in words(payment.text) }
         return when {
             named == 0 -> Answer.NO
@@ -122,6 +158,9 @@ object BillMatcher {
     /** The confirmed amount closest to [item]'s, if it's close enough to be the same bill. */
     fun nearAmount(payment: PaymentConfirmation, item: RecurringTransaction): Double? =
         payment.amounts.minByOrNull { abs(it - item.amount) }?.takeIf { abs(it - item.amount) <= item.amount * NEAR_AMOUNT }
+
+    /** The words of a bill's or payee's name that say who it is. */
+    private fun billerWords(title: String): Set<String> = words(title).filterTo(mutableSetOf()) { it.length >= 3 && it !in GENERIC_WORDS }
 
     private fun words(text: String): Set<String> = text.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filterTo(mutableSetOf()) { it.isNotEmpty() }
 

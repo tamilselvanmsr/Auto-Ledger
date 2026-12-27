@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Behind the wallet while the app starts, when the app follows the phone's theme -->
+    <color name="opening_background">#FFFFFF</color>
+</resources>

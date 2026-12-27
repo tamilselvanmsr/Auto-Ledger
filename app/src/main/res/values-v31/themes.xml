@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12 and later show this opening screen by themselves. The app's animation carries on from it. -->
+    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@drawable/opening_window</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/opening_wallet</item>
+        <item name="android:windowSplashScreenBackground">@color/opening_background</item>
+    </style>
+
+    <!-- One for each theme in the app: the page colors in Color.kt -->
+    <style name="Theme.MyApplication.Dark"><item name="android:windowSplashScreenBackground">#000000</item></style>
+    <style name="Theme.MyApplication.Light"><item name="android:windowSplashScreenBackground">#FFFFFF</item></style>
+    <style name="Theme.MyApplication.Forest"><item name="android:windowSplashScreenBackground">#F0F7EF</item></style>
+    <style name="Theme.MyApplication.Gold"><item name="android:windowSplashScreenBackground">#FEFCE8</item></style>
+    <style name="Theme.MyApplication.Jade"><item name="android:windowSplashScreenBackground">#F0FDF8</item></style>
+    <style name="Theme.MyApplication.Sand"><item name="android:windowSplashScreenBackground">#FDF8F2</item></style>
+    <style name="Theme.MyApplication.Midnight"><item name="android:windowSplashScreenBackground">#0D0D1A</item></style>
+    <style name="Theme.MyApplication.Ocean"><item name="android:windowSplashScreenBackground">#ECF5F9</item></style>
+</resources>

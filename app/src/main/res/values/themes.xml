@@ -1,7 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar" />
+    <style name="Theme.MyApplication" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@drawable/opening_window</item>
+    </style>
+
+    <!-- Only used from Android 12 on (values-v31), but every resource needs a default -->
+    <style name="Theme.MyApplication.Dark" />
+    <style name="Theme.MyApplication.Light" />
+    <style name="Theme.MyApplication.Forest" />
+    <style name="Theme.MyApplication.Gold" />
+    <style name="Theme.MyApplication.Jade" />
+    <style name="Theme.MyApplication.Sand" />
+    <style name="Theme.MyApplication.Midnight" />
+    <style name="Theme.MyApplication.Ocean" />
 
     <style name="WidgetLabel">
         <item name="android:layout_width">wrap_content</item>

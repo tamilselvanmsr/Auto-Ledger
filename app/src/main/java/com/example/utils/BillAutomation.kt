@@ -36,6 +36,9 @@ class BillAutomationResult {
 /** A payment that may settle an Upcoming item: a record, or a biller's confirmation SMS. */
 private data class Evidence(val key: String, val amount: Double, val timestamp: Long)
 
+/** An open Upcoming item and the recorded payment [tx] that settles it; [named] = the payment also names it. */
+private class Claim(val item: RecurringTransaction, val due: Long, val tx: TransactionEntry, val named: Boolean)
+
 /**
  * Keeps Upcoming up to date from SMS: adds bills and e-mandates, follows announced debits and
  * cancellations, and marks an item paid once its payment is recorded or the biller confirms it. Runs
@@ -50,7 +53,6 @@ object BillAutomation {
     private const val ASK_ID_BASE = 7_200_000
     private const val ASK_MAX_AGE_DAYS = 10
     private const val ASK_MAX_AGE_DAYS_SCAN = 45
-    private const val SAME_BILL_DAYS = 3
     private const val NOTICE_DAYS = 7
     private const val MAX_ROUNDS = 12
 
@@ -164,15 +166,17 @@ object BillAutomation {
         }
         // The bank and an app such as CRED both send the same bill, sometimes a day apart.
         val items = dao.getAllRecurringTransactionsSync()
+        fun isDueThen(due: Long) = abs(UpcomingSchedule.daysUntil(due, bill.dueDate)) <= BillMatcher.SAME_BILL_DAYS
         val same = items.firstOrNull { item ->
-            item.note?.startsWith(BillMatcher.SMS_BILL_NOTE) == true && abs(UpcomingSchedule.daysUntil(item.startDate, bill.dueDate)) <= SAME_BILL_DAYS &&
+            item.note?.startsWith(BillMatcher.SMS_BILL_NOTE) == true && isDueThen(item.startDate) &&
                 (if (bill.lastFour != null) BillMatcher.billedCardOf(item) == bill.lastFour else item.title.equals(bill.title, ignoreCase = true))
-        }
+        } ?: items.firstOrNull { BillMatcher.isAddedByHand(it, bill) }
         if (same != null) {
-            if (UpcomingSchedule.nextDue(same) != null && !BillMatcher.sameAmount(same.amount, bill.amount)) {
+            val due = UpcomingSchedule.nextDue(same)
+            if (due != null && isDueThen(due) && !BillMatcher.sameAmount(same.amount, bill.amount)) {
                 dao.updateRecurringTransaction(same.copy(amount = bill.amount))
                 markNew(context, itemRowKey(same.id))
-                result.messages += "Bill updated" to "${same.title}\nNow ${money(bill.amount)}, due ${day(same.startDate)}"
+                result.messages += "Bill updated" to "${same.title}\nNow ${money(bill.amount)}, due ${day(due)}"
             }
             return
         }
@@ -287,29 +291,38 @@ object BillAutomation {
             val used = history(context).mapNotNullTo(mutableSetOf()) { it.paidBy }
             val transactions = dao.getTransactionsBetween(open.minOf { it.second } - 25 * BillMatcher.DAY_MS, now + BillMatcher.DAY_MS)
                 .filter { BillMatcher.txKey(it) !in used }.sortedBy { it.timestamp }
-            val claims = open.mapNotNull { (item, due) ->
+            val claims = mutableListOf<Claim>()
+            val questions = mutableListOf<Claim>()
+            open.forEach { (item, due) ->
                 val card = BillMatcher.billedCardOf(item)?.let { accountFor(dao, it, null)?.name }
-                fun allowed(tx: TransactionEntry) = matchKey(item.title, due, BillMatcher.txKey(tx)) !in ruledOut
-                val certain = transactions.firstOrNull { BillMatcher.settles(it, item, due, card) && allowed(it) }
-                if (certain == null) {
-                    transactions.lastOrNull { BillMatcher.mightSettle(it, item, due, card) && allowed(it) }?.let { ask(context, item, due, evidenceOf(it), now, askDays) }
-                }
-                certain?.let { Triple(item, due, it) }
+                val possible = transactions.filter { matchKey(item.title, due, BillMatcher.txKey(it)) !in ruledOut }
+                val named = possible.firstOrNull { BillMatcher.settles(it, item, due, card) }
+                val certain = named ?: possible.firstOrNull { BillMatcher.paidByAmount(it, item, due) == BillMatcher.Answer.PAID }
+                if (certain != null) claims += Claim(item, due, certain, named != null)
+                else possible.filter { BillMatcher.mightSettle(it, item, due, card) || BillMatcher.paidByAmount(it, item, due) == BillMatcher.Answer.ASK }
+                    .mapTo(questions) { Claim(item, due, it, named = false) }
             }
-            if (claims.isEmpty()) return
             var marked = false
-            claims.groupBy { BillMatcher.txKey(it.third) }.values.forEach { rivals ->
-                val (item, due, tx) = rivals.minBy { it.second }
+            claims.groupBy { BillMatcher.txKey(it.tx) }.values.forEach { all ->
+                // A bill that the payment names comes before one that only has the same amount.
+                val rivals = all.filter { it.named }.ifEmpty { all }
+                val claim = rivals.minBy { it.due }
                 if (rivals.size == 1) {
-                    markPaid(context, dao, item, due, BillMatcher.txKey(tx), tx.timestamp, tx.amount)
-                    result.messages += (if (item.type == "INCOME") "Marked as received" else "Marked as paid") to
-                        paidText(item, due, tx.amount)
+                    markPaid(context, dao, claim.item, claim.due, BillMatcher.txKey(claim.tx), claim.tx.timestamp, claim.tx.amount)
+                    result.messages += (if (claim.item.type == "INCOME") "Marked as received" else "Marked as paid") to
+                        paidText(claim.item, claim.due, claim.tx.amount)
                     marked = true
                 } else {
-                    ask(context, item, due, evidenceOf(tx), now, askDays)
+                    ask(context, claim.item, claim.due, evidenceOf(claim.tx), now, askDays)
                 }
             }
-            if (!marked) return
+            if (!marked) {
+                // Only about payments that no bill has claimed, and the latest one for each bill.
+                val claimed = claims.map { BillMatcher.txKey(it.tx) }.toSet()
+                questions.filter { BillMatcher.txKey(it.tx) !in claimed }.groupBy { it.item.id }.values.map { it.last() }
+                    .forEach { ask(context, it.item, it.due, evidenceOf(it.tx), now, askDays) }
+                return
+            }
         }
     }
 
@@ -364,6 +377,7 @@ object BillAutomation {
     ) {
         dao.updateRecurringTransaction(item.copy(lastExecutedDate = due))
         UpcomingReminders.cancel(context, item.id)
+        NotificationManagerCompat.from(context).cancel(ASK_ID_BASE + item.id) // the biller's SMS can answer the question
         val history = history(context)
         var entryId = System.currentTimeMillis()
         while (history.any { it.id == entryId }) entryId++

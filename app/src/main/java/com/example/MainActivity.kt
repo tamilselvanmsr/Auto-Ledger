@@ -5,6 +5,7 @@ import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -67,6 +68,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -544,14 +546,39 @@ class MainActivity : FragmentActivity() {
         )[FinanceViewModel::class.java]
     }
 
+    /** Whether Android's own opening screen (Android 12 and later) has made way for the app. */
+    private var systemScreenGone by mutableStateOf(Build.VERSION.SDK_INT < Build.VERSION_CODES.S)
+    private var isPageDark = false
+
     /** Tapping a system notification (backup / budget alert) or a widget should jump straight to that
-     * section instead of just opening the app wherever it last was. */
-    private fun handleDeepLinkIntent(intent: android.content.Intent?) {
-        val target = intent?.getStringExtra(EXTRA_DEEPLINK_TARGET) ?: return
+     * section instead of just opening the app wherever it last was. Returns whether there was such a tap. */
+    private fun handleDeepLinkIntent(intent: android.content.Intent?): Boolean {
+        val target = intent?.getStringExtra(EXTRA_DEEPLINK_TARGET) ?: return false
         // Reopened from the recent apps list: Android passes the old tap along again.
-        if (intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (intent.flags and android.content.Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return false
         val categoryKey = intent.getStringExtra(EXTRA_DEEPLINK_CATEGORY)
         financeViewModel.setPendingDeepLink(target, categoryKey)
+        return true
+    }
+
+    /** Dark status and navigation bar icons on a light page and light ones on a dark page, whatever the phone's own theme is. */
+    private fun matchBarIcons() {
+        val bars = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        bars.isAppearanceLightStatusBars = !isPageDark
+        bars.isAppearanceLightNavigationBars = !isPageDark
+    }
+
+    /** The style in values-v31 whose opening screen has the page color of the theme picked in the app; none follows the phone. */
+    private fun openingStyleFor(themeMode: String): Int = when (themeMode) {
+        "dark" -> R.style.Theme_MyApplication_Dark
+        "light" -> R.style.Theme_MyApplication_Light
+        "forest" -> R.style.Theme_MyApplication_Forest
+        "gold" -> R.style.Theme_MyApplication_Gold
+        "jade" -> R.style.Theme_MyApplication_Jade
+        "sand" -> R.style.Theme_MyApplication_Sand
+        "midnight" -> R.style.Theme_MyApplication_Midnight
+        "ocean" -> R.style.Theme_MyApplication_Ocean
+        else -> android.content.res.Resources.ID_NULL
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -568,12 +595,20 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Not again when the screen is only rebuilt, after a rotation for instance.
-        if (savedInstanceState == null) handleDeepLinkIntent(intent)
-        // Only a fresh start shows the overdue reminder: no saved state means the app wasn't just
-        // recreated (rotation) or restored after Android reclaimed it in the background.
-        if (savedInstanceState == null) financeViewModel.showOverduePromptOnLaunch()
+        // No saved state means the app wasn't just recreated (rotation) or restored after Android reclaimed it in
+        // the background. Only such a start follows a tapped widget or notification and shows the overdue reminder.
+        val freshStart = savedInstanceState == null
+        // The opening animation would only be in the way of a tapped widget or notification.
+        val playOpening = freshStart && !handleDeepLinkIntent(intent)
         enableEdgeToEdge()
+        if (playOpening && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android's screen goes at once instead of fading: its wallet stands exactly where the animation's is.
+            splashScreen.setOnExitAnimationListener { screen ->
+                screen.remove()
+                matchBarIcons()
+                systemScreenGone = true
+            }
+        }
         setContent {
             val vm: FinanceViewModel = financeViewModel
             val themeMode by vm.themeMode.collectAsStateWithLifecycle()
@@ -581,10 +616,24 @@ class MainActivity : FragmentActivity() {
             val isFlatStyle by vm.isFlatStyle.collectAsStateWithLifecycle()
             val lift = AppStyle.shadows
             val appColors = remember(themeMode, systemDark, isFlatStyle, lift) { appColorsFor(themeMode, systemDark, isFlatStyle, lift) }
+            SideEffect {
+                isPageDark = appColors.isDark
+                matchBarIcons()
+            }
+            // Behind the page there's still the picture that older Android versions show while the app starts.
+            LaunchedEffect(appColors.effectiveBg) {
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(appColors.effectiveBg.toArgb()))
+            }
+            LaunchedEffect(themeMode) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) splashScreen.setSplashScreenTheme(openingStyleFor(themeMode)) // from the next start on
+            }
             MyApplicationTheme(darkTheme = appColors.isDark) {
                 androidx.compose.runtime.CompositionLocalProvider(LocalAppColors provides appColors) {
-                    AppLockGate(viewModel = vm) {
-                        MainAppScreen(vm)
+                    OpeningScreen(playOpening, systemScreenGone = { systemScreenGone }) { opening ->
+                        LaunchedEffect(opening) { if (freshStart && !opening) vm.showOverduePromptOnLaunch() }
+                        AppLockGate(viewModel = vm, opening = opening) {
+                            MainAppScreen(vm, opening)
+                        }
                     }
                 }
             }
@@ -603,7 +652,7 @@ class MainActivity : FragmentActivity() {
  * locked out of their own data (e.g. if they later remove all fingerprints from the device).
  */
 @Composable
-private fun AppLockGate(viewModel: FinanceViewModel, content: @Composable () -> Unit) {
+private fun AppLockGate(viewModel: FinanceViewModel, opening: Boolean, content: @Composable () -> Unit) {
     val context = LocalContext.current
     val appLockEnabled by viewModel.appLockEnabled.collectAsStateWithLifecycle()
     var unlockedThisSession by rememberSaveable { mutableStateOf(false) }
@@ -723,8 +772,9 @@ private fun AppLockGate(viewModel: FinanceViewModel, content: @Composable () -> 
             view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
             onDispose { view.viewTreeObserver.removeOnWindowFocusChangeListener(listener) }
         }
-        LaunchedEffect(hasWindowFocus) {
-            if (hasWindowFocus) {
+        // The opening animation comes first: the prompt would cover it.
+        LaunchedEffect(hasWindowFocus, opening) {
+            if (hasWindowFocus && !opening) {
                 launchBiometricPrompt()
             }
         }
@@ -874,7 +924,7 @@ private fun ConsentBullet(icon: androidx.compose.ui.graphics.vector.ImageVector,
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
+fun MainAppScreen(viewModel: FinanceViewModel = viewModel(), opening: Boolean = false) {
     val context = LocalContext.current
     val c = LocalAppColors.current
     val isPaidMain by viewModel.isPaidFeaturesEnabled.collectAsStateWithLifecycle()
@@ -887,7 +937,9 @@ fun MainAppScreen(viewModel: FinanceViewModel = viewModel()) {
     // Show a one-time full-screen consent dialog on the very first install. Only after the
     // user taps "I Agree & Continue" do we mark the app as launched and jump to SMS Scan.
     // Later opens resume a first-run tour that was interrupted before it finished.
-    LaunchedEffect(Unit) {
+    // Both wait for the opening animation, which they'd cover.
+    LaunchedEffect(opening) {
+        if (opening) return@LaunchedEffect
         if (viewModel.isFirstLaunch()) {
             showFirstRunConsent = true
         } else {
@@ -2319,9 +2371,11 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                         }
                     }
 
+                    val pageSide = if (c.isBorderless) 6.dp else 12.dp
                     LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        contentPadding = PaddingValues(horizontal = pageSide),
+                        modifier = Modifier.overSidePadding(pageSide)
                     ) {
                         // Same visibility rule used for the "ALL" total above, so the chip
                         // row and the aggregate never disagree about which accounts count.
@@ -2335,10 +2389,12 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
                                 walletsBalances[name] ?: 0.0
                             }
 
-                            val cardBorderColor by animateColorAsState(if (isSelected) c.accent else c.subtleBorder, tween(220), label = "WalletBorder")
+                            val outline = if (c.isBorderless) c.flatDivider else c.border
+                            val cardBorderColor by animateColorAsState(if (isSelected) c.accent else outline, tween(220), label = "WalletBorder")
                             val cardBg by animateColorAsState(
                                 // Dark themes stay dark: there only the outline marks the picked wallet.
-                                if (isSelected && !c.isDark) c.accentDim else if (c.isBorderless) c.surfaceVariant else c.cardBg, tween(220), label = "WalletFill"
+                                if (c.isBorderless) Color.Transparent else if (isSelected && !c.isDark) c.accentDim.compositeOver(c.cardBg) else c.cardBg,
+                                tween(220), label = "WalletFill"
                             )
                             val walletAccType = if (name == "All") "ALL" else accounts.find { it.name == name }?.type ?: ""
                             val walletTypeColor = when (walletAccType) {
@@ -2351,13 +2407,19 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
 
                             Box(
                                 Modifier
-                                    .bouncyClickable(TileShape) { viewModel.setSelectedWalletFilter(name) }
+                                    .bouncyClickable(if (c.isBorderless) RectangleShape else TileShape, c.cardElevation) { viewModel.setSelectedWalletFilter(name) }
                                     .background(cardBg)
-                                    .border(1.dp, cardBorderColor, TileShape)
+                                    // Flat style has no boxes: a line under each wallet, thicker under the picked one.
+                                    .then(
+                                        if (!c.isBorderless) Modifier.border(1.dp, cardBorderColor, TileShape) else Modifier.drawBehind {
+                                            val line = if (isSelected) 2.5.dp.toPx() else 1.dp.toPx()
+                                            drawLine(cardBorderColor, Offset(0f, size.height - line / 2), Offset(size.width, size.height - line / 2), line)
+                                        }
+                                    )
                                     .width(132.dp)
                                     .testTag("wallet_selector_$name")
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
+                                Column(modifier = Modifier.padding(horizontal = if (c.isBorderless) 6.dp else 12.dp, vertical = 12.dp)) {
                                     if (name == "All") {
                                         Icon(imageVector = Icons.Default.AllInclusive, contentDescription = name, tint = walletTypeColor, modifier = Modifier.size(22.dp))
                                     } else {
@@ -2708,8 +2770,9 @@ fun DashboardScreen(viewModel: FinanceViewModel, listState: LazyListState) {
             spacedItem("empty") {
                 Surface(
                     color = c.panelBg,
-                    shape = corner(20.dp),
+                    shape = CardShape,
                     border = BorderStroke(1.dp, c.border),
+                    shadowElevation = c.cardElevation,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -3540,7 +3603,8 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                     OutlinedButton(
                         onClick = { showModeMenu = !showModeMenu },
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.text),
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = c.cardBg, contentColor = c.text),
+                        elevation = ButtonDefaults.buttonElevation(defaultElevation = c.cardElevation, pressedElevation = c.cardElevation),
                         border = BorderStroke(1.dp, if (showModeMenu) c.accent else c.subtleBorder),
                         shape = TileShape,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp)
@@ -3819,7 +3883,10 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
 
                         // ── Period summary card ────────────────────────────────
-                        Surface(color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = corner(14.dp), border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = TileShape, shadowElevation = c.cardElevation,
+                            border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()
+                        ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text("PERIOD SUMMARY", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp, color = c.textSecondary)
                                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -4316,7 +4383,10 @@ fun AnalyticsScreen(viewModel: FinanceViewModel, listState: LazyListState = reme
                         }
                         if (c.isBorderless) HorizontalDivider(color = c.flatDivider)
                         // ── Fill chart: share of total ────────────────────────
-                        Surface(color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = corner(14.dp), border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()) {
+                        Surface(
+                            color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = TileShape, shadowElevation = c.cardElevation,
+                            border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()
+                        ) {
                             Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text("SHARE OF TOTAL", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 1.sp, color = c.textSecondary)
                                 // Pie (left half) + percentage info (right half), equal halves
@@ -7139,7 +7209,10 @@ fun BudgetsScreen(
 
                         // ── Progress ─────────────────────────────────────────
                         if (limitDetail > 0) {
-                            Surface(color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = corner(14.dp), border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = TileShape, shadowElevation = c.cardElevation,
+                                border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Column(modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 8.dp) else PaddingValues(16.dp)), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     // Fill bar with text inside
                                     Box(modifier = Modifier.fillMaxWidth().height(44.dp).border(1.5.dp, progressColor.copy(alpha = 0.5f), corner(8.dp)).clip(corner(8.dp))) {
@@ -7158,7 +7231,10 @@ fun BudgetsScreen(
 
                         // ── Daily breakdown ──────────────────────────────────
                         if (limitDetail > 0) {
-                            Surface(color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = corner(14.dp), border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()) {
+                            Surface(
+                                color = if (c.isBorderless) Color.Transparent else c.cardBg, shape = TileShape, shadowElevation = c.cardElevation,
+                                border = if (!c.isBorderless) BorderStroke(1.dp, c.border) else null, modifier = Modifier.fillMaxWidth()
+                            ) {
                                 Column(modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 8.dp) else PaddingValues(16.dp)), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                     // Day-of-month progress — how far through the month we
                                     // are (time elapsed), distinct from the spend-vs-budget
@@ -7908,6 +7984,7 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
                     containerColor = c.cardBg,
                     contentColor = c.text
                 ),
+                elevation = ButtonDefaults.buttonElevation(defaultElevation = c.cardElevation, pressedElevation = c.cardElevation),
                 border = if (c.isBorderless) null else BorderStroke(1.dp, c.border),
                 shape = TileShape,
                 modifier = Modifier
@@ -7929,8 +8006,9 @@ fun AccountScreen(viewModel: FinanceViewModel, listState: LazyListState = rememb
             item {
                 Surface(
                     color = c.panelBg,
-                    shape = corner(20.dp),
+                    shape = CardShape,
                     border = BorderStroke(1.dp, c.border),
+                    shadowElevation = c.cardElevation,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -9065,16 +9143,9 @@ fun AutoScanHubScreen(
         item {
             // Scanning SMS is a Pro feature: without Pro the card is dimmed, with a PRO lock that opens the Pro page.
             ProGate(isPaid = isPaid, modifier = Modifier.fillMaxWidth()) {
-            Surface(
-                color = if (c.isBorderless) Color.Transparent else c.cardBg,
-                shape = if (c.isBorderless) RoundedCornerShape(0.dp) else corner(18.dp),
-                border = if (c.isBorderless) null else BorderStroke(1.dp, c.accent.copy(0.45f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(if (c.isBorderless) PaddingValues(vertical = 8.dp) else PaddingValues(16.dp)),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
+            // The same box as the groups of rows below it, so it follows every choice in Appearance.
+            GroupCard {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     // Centered, as before: the shield on top, then the name, its tagline and what it does.
                     Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                         // The shield, on its own (no tile behind it): three quick taps show the parser exclusion
@@ -9262,6 +9333,8 @@ fun AutoScanHubScreen(
             if (c.isBorderless) HorizontalDivider(color = c.flatDivider, thickness = if (c.isDark) 1.dp else 1.5.dp)
             Card(
                 colors = CardDefaults.cardColors(containerColor = c.cardBg),
+                shape = CardShape,
+                elevation = CardDefaults.cardElevation(defaultElevation = c.cardElevation),
                 border = if (c.isBorderless) null else BorderStroke(1.dp, c.expense.copy(alpha = 0.25f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -13521,8 +13594,9 @@ private fun UpcomingScreen(viewModel: FinanceViewModel, onDismiss: () -> Unit) {
                             }
                             Surface(
                                 color = c.panelBg,
-                                shape = corner(20.dp),
+                                shape = CardShape,
                                 border = BorderStroke(1.dp, c.border),
+                                shadowElevation = c.cardElevation,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(

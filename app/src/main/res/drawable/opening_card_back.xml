@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The gold card behind the wallet -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="288dp" android:height="288dp" android:viewportWidth="151.6" android:viewportHeight="151.6">
+    <group android:translateX="21.8" android:translateY="14.8">
+        <path android:fillColor="#FFD54F" android:pathData="M38,32 Q36,32 36,34 L36,62 L84,62 L84,36 Q84,32 80,32 Z" />
+    </group>
+</vector>

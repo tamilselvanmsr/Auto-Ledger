@@ -69,6 +69,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -133,11 +134,22 @@ fun Modifier.pressScale(source: InteractionSource, pressedScale: Float = 0.96f):
     return graphicsLayer { scaleX = scale; scaleY = scale }
 }
 
-/** A [clickable] for cards and tiles that also reacts with [pressScale]. */
+/** A [clickable] for cards and tiles that also reacts with [pressScale]. A card on the page gets its shadow with [elevation]. */
 @Composable
-fun Modifier.bouncyClickable(shape: Shape, onClick: () -> Unit): Modifier {
+fun Modifier.bouncyClickable(shape: Shape, elevation: Dp = 0.dp, onClick: () -> Unit): Modifier {
     val source = remember { MutableInteractionSource() }
-    return pressScale(source).clip(shape).clickable(source, LocalIndication.current, onClick = onClick)
+    return pressScale(source).shadow(elevation, shape).clip(shape).clickable(source, LocalIndication.current, onClick = onClick)
+}
+
+/**
+ * Stretches a row that scrolls sideways over the page's [side] padding, so its cards slide out at the screen's edge.
+ * Give the row the same content padding. Without this the row's own edge would cut off the first card's shadow.
+ */
+fun Modifier.overSidePadding(side: Dp): Modifier = layout { measurable, constraints ->
+    val extra = side.roundToPx()
+    val width = constraints.maxWidth + extra * 2
+    val row = measurable.measure(constraints.copy(minWidth = width, maxWidth = width))
+    layout(constraints.maxWidth, row.height) { row.place(-extra, 0) }
 }
 
 /** Fades and grows a pop-up in when it opens. */

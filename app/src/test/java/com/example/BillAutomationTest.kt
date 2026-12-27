@@ -230,6 +230,85 @@ class BillAutomationTest {
         assertEquals(587.64, history().single().amount, 0.001)
     }
 
+    // ── Paid by UPI, without the biller's name ────────────────────────────────
+
+    private val upiCardBody = "Txn Rs.412.35\nOn HDFC Bank Card 4321\nAt *ecom@axisb\nby UPI 100000000001\nOn 06-12\nNot You?\n" +
+        "Call 18000000000/SMS BLOCK CC 4321 to 7000000000."
+
+    private fun paid(title: String, amount: Double, at: Long, smsBody: String? = null) =
+        TransactionEntry(title = title, amount = amount, category = "UPI", type = "EXPENSE", timestamp = at, smsBody = smsBody)
+
+    private suspend fun FinanceDao.dueDates() = getAllRecurringTransactionsSync().associate { it.title to UpcomingSchedule.nextDue(it) }
+
+    @Test fun `a UPI payment that names nobody settles the bill with exactly its amount`() = withDao { dao ->
+        val at = time(2026, 12, 6, 18)
+        val read = SmsParser.parseOffline(upiCardBody, "JD-HDFCBK-S", at)!!
+        assertEquals("ecom@axisb", read.title)
+        assertEquals("EXPENSE", read.type)
+        dao.insertRecurringTransaction(planned("BSNL Postpaid bill", 412.35, time(2026, 12, 7), UpcomingSchedule.ONCE))
+        dao.insertRecurringTransaction(planned("Club fee", 500.0, time(2026, 12, 7)))
+        dao.insertTransaction(paid(read.title, read.amount, at, upiCardBody))
+        dao.insertTransaction(paid("shop@okbank", 500.0, at))
+        val result = BillAutomation.process(app, dao, emptyList(), since, time(2026, 12, 27), manualScan = true)
+        assertEquals("only asked about the round amount", mapOf("BSNL Postpaid bill" to null, "Club fee" to time(2026, 12, 7)), dao.dueDates())
+        assertEquals(at, history().single().doneAt)
+        assertEquals("Marked as paid", result.messages.single().first)
+    }
+
+    @Test fun `a payment settles a bill by its amount only when nothing else speaks against it`() {
+        val due = time(2026, 12, 7)
+        fun answer(payee: String, amount: Double, at: Long = time(2026, 12, 6), item: RecurringTransaction = planned("BSNL Postpaid", amount, due)) =
+            BillMatcher.paidByAmount(paid(payee, amount, at), item, item.startDate)
+        assertEquals(BillMatcher.Answer.PAID, answer("ecom@axisb", 412.35))
+        assertEquals(BillMatcher.Answer.PAID, answer("Google Pay", 412.35))
+        assertEquals(BillMatcher.Answer.PAID, answer("BSNL", 412.35))
+        assertEquals("another name", BillMatcher.Answer.ASK, answer("Swiggy", 412.35))
+        assertEquals("a round amount", BillMatcher.Answer.ASK, answer("ecom@axisb", 412.0))
+        assertEquals(BillMatcher.Answer.NO, answer("Swiggy", 412.0))
+        assertEquals("last month's", BillMatcher.Answer.NO, answer("ecom@axisb", 412.35, time(2026, 11, 7)))
+        assertEquals("too late", BillMatcher.Answer.NO, answer("ecom@axisb", 412.35, time(2026, 12, 18)))
+        assertEquals("another amount", BillMatcher.Answer.NO, answer("ecom@axisb", 412.35, item = planned("BSNL Postpaid", 412.45, due)))
+        assertEquals("has its own SMS", BillMatcher.Answer.NO, answer("ecom@axisb", 649.5, time(2027, 1, 9), mandateItem(649.5)))
+    }
+
+    @Test fun `two bills of the same amount are told apart by name or left alone`() {
+        fun duesAfter(payee: String): Map<String, Long?> {
+            app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().clear().commit()
+            var dues = emptyMap<String, Long?>()
+            withDao { dao ->
+                dao.insertRecurringTransaction(planned("BSNL Postpaid", 412.35, time(2026, 12, 7)))
+                dao.insertRecurringTransaction(planned("Water bill", 412.35, time(2026, 12, 6)))
+                dao.insertTransaction(paid(payee, 412.35, time(2026, 12, 5)))
+                BillAutomation.process(app, dao, emptyList(), since, time(2026, 12, 8))
+                dues = dao.dueDates()
+            }
+            return dues
+        }
+        assertEquals(mapOf("BSNL Postpaid" to time(2026, 12, 7), "Water bill" to time(2026, 12, 6)), duesAfter("ecom@axisb"))
+        assertEquals(mapOf("BSNL Postpaid" to time(2027, 1, 7), "Water bill" to time(2026, 12, 6)), duesAfter("BSNL Postpaid GPay"))
+    }
+
+    @Test fun `a bill added by hand isn't added again from its SMS`() = withDao { dao ->
+        fun sms(body: String, sender: String, at: Long) = IncomingSms(body, sender, at, parsed = false)
+        val lastMonth = sms(
+            "Your BSNL Postpaid bill payment of Rs. 412.35 is successful. Total amount paid: Rs. 420.1 including convenience fee (if any).",
+            "JD-TATANU-S", time(2026, 11, 7, 9)
+        )
+        val ready = sms("Your BSNL Postpaid bill of Rs. 412.35 is ready. Pay by 07-Dec to avoid late charges: https://example.com", "JD-MYTNEU-S", time(2026, 12, 2, 9))
+        val reminder = sms("Your BSNL Postpaid bill of Rs. 412.35 is due in 3 days. Pay now to avoid late charges: https://example.com", "JK-TNBPAY-S", time(2026, 12, 4, 9))
+        assertEquals(time(2026, 12, 7), BillSmsParser.parseBill(reminder.body, reminder.sender, reminder.timestamp)!!.dueDate)
+        assertNull(SmsParser.parseOffline(reminder.body, reminder.sender, reminder.timestamp))
+
+        dao.insertRecurringTransaction(planned("BSNL Postpaid bill", 400.0, time(2026, 12, 7)))
+        BillAutomation.process(app, dao, listOf(lastMonth, ready, reminder), time(2026, 11, 1), time(2026, 12, 4, 10))
+        assertEquals("last month's payment isn't for this bill", mapOf("BSNL Postpaid bill" to time(2026, 12, 7)), dao.dueDates())
+        assertEquals("the SMS knows the amount", 412.35, dao.getAllRecurringTransactionsSync().single().amount, 0.001)
+
+        dao.insertTransaction(paid("ecom@axisb", 412.35, time(2026, 12, 6, 18)))
+        repeat(2) { BillAutomation.process(app, dao, listOf(reminder), since, time(2026, 12, 6, 19)) }
+        assertEquals("paid, and its reminder adds nothing", mapOf("BSNL Postpaid bill" to time(2027, 1, 7)), dao.dueDates())
+    }
+
     private fun planned(title: String, amount: Double, due: Long, frequency: String = "MONTHLY") = RecurringTransaction(
         title = title, amount = amount, category = "BILLS", type = "EXPENSE", frequency = frequency, startDate = due,
         endDate = if (frequency == UpcomingSchedule.ONCE) due else Long.MAX_VALUE, autoLog = false

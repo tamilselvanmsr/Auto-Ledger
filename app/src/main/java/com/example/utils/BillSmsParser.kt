@@ -40,6 +40,7 @@ object BillSmsParser {
 
     private val AMOUNT_REGEX = regex("(?:\\brs\\.?|\\binr\\b|₹)\\s*([0-9][0-9,]*(?:\\.[0-9]{1,2})?)")
     private val DUE_DATE_REGEX = regex("\\b(?:due\\s*(?:date|on|by)|payable\\s+(?:by|on)|pay\\s+by|last\\s+date)\\s*(?:is\\s+|on\\s+|[:-]\\s*)?$DATE")
+    private val DUE_IN_DAYS_REGEX = regex("\\bdue\\s+(?:in\\s+([0-9]{1,2})\\s+days?|(today)|(tomorrow))\\b")
     private val NOT_PAID_YET_REGEX = regex(
         "\\b(?:will|shall|to)\\s+be\\s+(?:auto[\\s-]?)?(?:debited|deducted|paid)\\b|\\bif\\s+(?:you\\s+have\\s+)?(?:already\\s+)?paid\\b"
     )
@@ -90,7 +91,7 @@ object BillSmsParser {
     fun parseBill(body: String, sender: String?, smsTimestamp: Long = System.currentTimeMillis()): BillSms? {
         if (!isBusinessSender(sender)) return null
         val text = clean(body)
-        val due = dateIn(DUE_DATE_REGEX, text, smsTimestamp) ?: return null
+        val due = dateIn(DUE_DATE_REGEX, text, smsTimestamp) ?: dueInDays(text, smsTimestamp) ?: return null
         if (MONEY_MOVED_REGEX.containsMatchIn(NOT_PAID_YET_REGEX.replace(text, " "))) return null
         val amount = billAmount(text) ?: return null
 
@@ -159,6 +160,13 @@ object BillSmsParser {
     fun isMandateCancellation(body: String, sender: String?): Boolean = isBusinessSender(sender) && MANDATE_CANCELLED_REGEX.containsMatchIn(clean(body))
 
     fun hubIdIn(body: String): String? = HUB_ID_REGEX.find(clean(body))?.groupValues?.get(1)
+
+    /** The due date of a reminder that only counts the days: "is due in 3 days", "due tomorrow". */
+    private fun dueInDays(text: String, smsTimestamp: Long): Long? {
+        val (count, today, tomorrow) = DUE_IN_DAYS_REGEX.find(text)?.destructured ?: return null
+        val days = if (today.isNotEmpty()) 0 else if (tomorrow.isNotEmpty()) 1 else count.toInt()
+        return Calendar.getInstance().apply { timeInMillis = UpcomingSchedule.startOfDay(smsTimestamp); add(Calendar.DAY_OF_YEAR, days) }.timeInMillis
+    }
 
     /** The date found by [regex] (which ends in [DATE]), as the start of that day. Without a year, it's the one nearest to the SMS. */
     private fun dateIn(regex: Regex, text: String, smsTimestamp: Long): Long? {

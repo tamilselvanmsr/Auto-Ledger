@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Android 11 and older show while the app starts. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/opening_background" />
+    <item android:drawable="@drawable/opening_wallet" android:width="288dp" android:height="288dp" android:gravity="center" />
+</layer-list>

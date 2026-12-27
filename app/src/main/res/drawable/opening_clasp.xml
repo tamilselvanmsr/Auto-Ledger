@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The wallet's clasp -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="288dp" android:height="288dp" android:viewportWidth="151.6" android:viewportHeight="151.6">
+    <group android:translateX="21.8" android:translateY="14.8">
+        <path android:fillColor="#FFB300" android:pathData="M54,65 m -6,0 a 6,6 0 1,0 12,0 a 6,6 0 1,0 -12,0" />
+        <path android:fillColor="#FFE082" android:pathData="M54,65 m -3,0 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0" />
+    </group>
+</vector>

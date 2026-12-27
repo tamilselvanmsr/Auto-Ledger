@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The empty wallet of the app's icon, which Android shows while the app starts. The opening animation begins with it, so the other opening_ drawables have the same size. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="288dp" android:height="288dp" android:viewportWidth="151.6" android:viewportHeight="151.6">
+    <group android:translateX="21.8" android:translateY="14.8">
+        <path android:fillColor="#1E293B" android:pathData="M20,52 H88 C92,52 94,54 94,58 V84 C94,88 92,90 88,90 H20 C16,90 14,88 14,84 V58 C14,54 16,52 20,52 Z" />
+        <path android:fillColor="#334155" android:pathData="M20,56 H88 V86 C88,88 86,90 84,90 H24 C22,90 20,88 20,86 Z" />
+        <path android:strokeColor="#64748B" android:strokeWidth="1.5" android:strokeLineCap="round" android:pathData="M24,86 H84" />
+    </group>
+</vector>

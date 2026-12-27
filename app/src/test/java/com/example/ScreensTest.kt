@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Looper
 import android.text.format.DateFormat
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
@@ -26,6 +27,7 @@ import com.example.data.CategoryResolver
 import com.example.data.FinanceDatabase
 import com.example.ui.AppStyle
 import com.example.ui.Corners
+import com.example.ui.OpeningScreen
 import com.example.ui.Spacing
 import com.example.ui.theme.AppColors
 import com.example.ui.theme.CardLift
@@ -117,6 +119,38 @@ class ScreensTest {
         open(goldAppColors().copy(isBorderless = true))
         openTabs("flat")
     }
+
+    /** Plays the opening animation step by step, then checks that it leaves the app ready to use. */
+    private fun playOpening(colors: AppColors, prefix: String) {
+        rule.mainClock.autoAdvance = false
+        val viewModel = FinanceViewModel(app)
+        rule.setContent {
+            MyApplicationTheme(darkTheme = colors.isDark) {
+                CompositionLocalProvider(LocalAppColors provides colors) {
+                    OpeningScreen(play = true, systemScreenGone = { true }) { opening -> MainAppScreen(viewModel, opening) }
+                }
+            }
+        }
+        rule.mainClock.advanceTimeBy(64)
+        rule.waitUntil(20_000) { shadowOf(Looper.getMainLooper()).idle(); viewModel.allTransactions.value.isNotEmpty() }
+        listOf(0, 450, 250, 250, 250, 350, 330, 120).forEachIndexed { index, wait ->
+            rule.mainClock.advanceTimeBy(wait.toLong())
+            rule.onNodeWithTag("opening").assertExists()
+            picture("$prefix-${index + 1}")
+        }
+        rule.onNodeWithTag("nav_tab_budgets").performClick()
+        rule.mainClock.advanceTimeBy(1_000)
+        rule.onNodeWithTag("opening").assertDoesNotExist()
+        rule.onNodeWithTag("nav_tab_budgets").assertIsNotSelected() // the tap came while the animation was still playing
+        rule.mainClock.autoAdvance = true
+        picture("$prefix-9")
+        rule.onNodeWithTag("nav_tab_budgets").performClick()
+        rule.onNodeWithTag("nav_tab_budgets").assertIsSelected()
+    }
+
+    @Test fun `the opening animation plays and makes way for the app`() = playOpening(darkAppColors(), "open-dark")
+
+    @Test fun `the opening animation plays in the light theme`() = playOpening(lightAppColors(), "open-light")
 
     @Test fun `the selected tab follows taps and swipes`() {
         open(darkAppColors())
@@ -240,6 +274,7 @@ class ScreensTest {
     }
 
     @Test fun `every tab opens with sharp corners, compact and soft`() {
+        app.getSharedPreferences("finance_settings", Context.MODE_PRIVATE).edit().putBoolean("paid_features_enabled", true).commit()
         val viewModel = open(appColorsFor("light", systemDark = false, lift = CardLift.SOFT))
         viewModel.setCorners(Corners.SHARP)
         viewModel.setSpacing(Spacing.COMPACT)
