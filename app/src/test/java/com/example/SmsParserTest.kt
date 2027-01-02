@@ -1250,4 +1250,68 @@ class SmsParserTest {
             result == null || result.isBalanceUpdate
         )
     }
+
+    // ─── Account numbers that show more than 4 digits ─────────────────────────
+
+    private val longAccountBody = "Your A/c XXX2123837  is credited by Rs. 55,000 Total Bal : Rs. 56,072.82 CR  " +
+        "Clr Bal : Rs. 56,072.82 CR as on:31/12/2026 11:51 -IndianBank"
+
+    @Test fun `Indian Bank credit with 7 visible digits is income for the account's last 4`() {
+        val result = SmsParser.parseOffline(longAccountBody, "JD-INDBNK-S")
+        assertNotNull(result)
+        assertEquals("INCOME", result!!.type)
+        assertEquals(55000.0, result.amount, 0.01)
+        assertEquals("3837", result.accountRef)
+        assertEquals("IND-3837", result.receiver)
+        assertEquals("IND Transfer", result.title)
+        assertEquals(56072.82, result.availableBalance ?: 0.0, 0.01)
+        val time = java.util.Calendar.getInstance().apply { clear(); set(2026, 11, 31, 11, 51) }.timeInMillis
+        assertEquals(time, result.parsedTimestamp!! / 60_000 * 60_000)
+    }
+
+    @Test fun `long masked account numbers work in debits and balance SMS too`() {
+        val debit = SmsParser.parseOffline("A/c. no. XXXXX2123837 debited by Rs. 250.00 on 31/12/2026 to RAVI STORES -IndianBank", "JD-INDBNK-S")
+        assertEquals("EXPENSE", debit!!.type)
+        assertEquals("3837", debit.accountRef)
+        val balance = SmsParser.parseOffline("Your available balance in A/c XXX2123837 is Rs. 56,072.82 -IndianBank", "JD-INDBNK-S")
+        assertTrue(balance!!.isBalanceUpdate)
+        assertEquals("3837", balance.accountRef)
+        assertEquals(56072.82, balance.availableBalance ?: 0.0, 0.01)
+    }
+
+    @Test fun `long numbers that are not a masked account are still no account reference`() {
+        assertFalse(SmsParser.hasAccountReference("Rs.100 paid. Transaction ID BPPTNO0981177175148658688"))
+        assertFalse(SmsParser.hasAccountReference("Rs.100 received from mobile XXXXX67890"))
+        assertFalse(SmsFilterUtility.isValidTransactionSms("Rs.100 paid for account 1234567890"))
+    }
+
+    // ─── A biller named like a wallet ─────────────────────────────────────────
+
+    @Test fun `a FASTag bill paid in Tata Neu isn't an Airtel Money expense`() {
+        // The bank or card that paid sends its own SMS, which is the record.
+        listOf("NETC F...", "NETC FASTag").forEach { biller ->
+            val body = "Hi, your Airtel Payments Bank $biller bill payment of Rs. 100.00 is successful. " +
+                "Transaction ID\n\nBPPTNO0981177175148658688 - Team TataNeu"
+            assertNull(SmsParser.parseOffline(body, "JX-TATANU-S"))
+            assertNotNull(com.example.utils.BillSmsParser.parseConfirmation(body, "JX-TATANU-S"))
+        }
+    }
+
+    @Test fun `a bill paid from a wallet is still that wallet's expense`() {
+        val result = SmsParser.parseOffline("Your BESCOM bill payment of Rs. 500.00 from Airtel Money is successful.", "AD-AIRBNK-S")
+        assertEquals("AIRTEL_WALLET", result!!.accountRef)
+        assertEquals("EXPENSE", result.type)
+        assertEquals(500.0, result.amount, 0.01)
+    }
+
+    @Test fun `a wallet named before the bill is still what paid`() {
+        val result = SmsParser.parseOffline("Rs. 500.00 paid using your Paytm wallet for electricity bill payment.", "JX-TATANU-S")
+        assertEquals("PAYTM_WALLET", result!!.accountRef)
+    }
+
+    @Test fun `spending from an Airtel Payments Bank account is still recorded`() {
+        val result = SmsParser.parseOffline("Rs. 100.00 debited from your Airtel Payments Bank account on 31-12-2026.", "AD-AIRBNK-S")
+        assertEquals("AIRTEL_WALLET", result!!.accountRef)
+        assertEquals("EXPENSE", result.type)
+    }
 }
