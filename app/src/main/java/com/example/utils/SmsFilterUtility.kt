@@ -41,12 +41,20 @@ object SmsFilterUtility {
     private fun isCompletedMandateCharge(lowerBody: String): Boolean =
         COMPLETED_MANDATE_CHARGE_REGEX.containsMatchIn(lowerBody) && !FAILED_CHARGE_REGEX.containsMatchIn(lowerBody)
 
+    /**
+     * An account or card number that shows more than its last 4 digits after the mask: "A/c XXX2123837".
+     * Only after an account word and with a mask, so that phone and reference numbers don't count.
+     */
+    internal const val LONG_MASKED_ACCOUNT = "(?:a/c|\\bac\\b|acct|acc|account|card)\\.?\\s*(?:no\\.?\\s*)?[xX*]{2,}(\\d{5,14})\\b"
+
     // 3. Accounts or card numbers typically show last 3 or 4 digits.
     // This matches:
     // - explicit patterns like a/c, acct, ending in, card, ending, xx, etc. followed by 3-4 digits (with optional stars/x)
     // We STRICTLY do not match standalone 3 or 4 digit numbers to avoid misclassifying years (like 2026) or dates.
+    // A masked number may also show more digits, as in Indian Bank's "A/c XXX2123837" (LONG_MASKED_ACCOUNT).
     private val ACC_CARD_PATTERN = Pattern.compile(
-        "(?i)(?:a/c|\\bac\\b|acct|acc|account|card|ending in|ending with|ending at|ending|ended with|ended|vpa|xx|\\*+|-|no\\.?)\\s*(?:no\\.?\\s*)?([xX*]*\\d{3,4})\\b"
+        "(?i)(?:a/c|\\bac\\b|acct|acc|account|card|ending in|ending with|ending at|ending|ended with|ended|vpa|xx|\\*+|-|no\\.?)\\s*(?:no\\.?\\s*)?([xX*]*\\d{3,4})\\b" +
+            "|$LONG_MASKED_ACCOUNT"
     )
 
     /** The word that makes the filter reject [body], or null when there's none. */

@@ -367,15 +367,17 @@ object SmsParser {
         return null
     }
 
-    // Returns the 3–4 digit account/card suffix, or null if not found.
+    // Returns the 3–4 digit account/card suffix, or null if not found. Of a longer masked number
+    // ("A/c XXX2123837") it's the last 4 digits, as accounts are matched by those.
     // Note: bare "-" is intentionally excluded — it falsely matched date separators (e.g. "22-May-2026").
     private fun extractAccountRef(lower: String): String? {
         val m = Pattern.compile(
-            "(?i)(?:a/c|\\bac\\b|acct|acc|account|card|ending in|ending with|ending at|ending|ended with|ended|vpa|xx|\\*+|no\\.?)\\s*(?:no\\.?\\s*)?([xX*]*\\d{3,4})\\b"
+            "(?i)(?:a/c|\\bac\\b|acct|acc|account|card|ending in|ending with|ending at|ending|ended with|ended|vpa|xx|\\*+|no\\.?)\\s*(?:no\\.?\\s*)?([xX*]*\\d{3,4})\\b" +
+                "|${SmsFilterUtility.LONG_MASKED_ACCOUNT}"
         ).matcher(lower)
         if (!m.find()) return null
-        val digits = (m.group(1) ?: "").replace("[^0-9]".toRegex(), "")
-        return digits.takeIf { it.length in 3..4 }
+        val digits = (m.group(1) ?: m.group(2) ?: "").replace("[^0-9]".toRegex(), "")
+        return digits.takeLast(4).takeIf { it.length >= 3 }
     }
 
     // ─── Special wallet parsers ───────────────────────────────────────────────────
@@ -495,10 +497,17 @@ object SmsParser {
         return INDIA_WALLETS.firstOrNull { it.ref == ref }?.displayName
     }
 
+    /**
+     * The biller in "your Airtel Payments Bank NETC FASTag bill payment of Rs.100 is successful". It's who was
+     * paid, not what paid: here the FASTag's issuer, whose name would otherwise read as the Airtel Money wallet.
+     */
+    private val PAID_BILLER_REGEX = Regex("\\byour\\s+(?:(?!\\b(?:from|using|via|with|through|for|towards|to|wallet|balance)\\b).){2,60}?\\s+bill\\s+payment\\b")
+
     private fun parseIndianWallet(cleanBody: String, lower: String, upperSender: String, smsTimestamp: Long?): SmsParsingResult? {
+        val withoutBiller = PAID_BILLER_REGEX.replace(lower, " ")
         val wallet = INDIA_WALLETS.firstOrNull { w ->
             w.senderSubstrings.any { upperSender.contains(it) } ||
-            w.bodyKeywords.any { lower.contains(it) }
+            w.bodyKeywords.any { withoutBiller.contains(it) }
         } ?: return null
 
         // Extract amount — suffix-style unit (e.g. "50 neucoins") for wallets that declare
@@ -767,7 +776,7 @@ object SmsParser {
         // Scrub noise: card/account refs, verb+amount pairs, standalone amounts, date strings
         var payeeBody = lowerBody
         payeeBody = payeeBody.replace("(?:spent on|from)\\s+(?:your\\s+)?(?:[a-zA-Z0-9\\s]+)?(?:card|credit card|debit card|acc|account|a/c|bank|acct)\\s*(?:a/c|acc|card)?\\s*(?:ending with|ending in|ending at|ending|ended with|ended|at|with)?\\s*[xX*\\s-]*\\d{3,4}".toRegex(), "")
-        payeeBody = payeeBody.replace("(?:a/c|\\bac\\b)\\.?\\s*(?:no\\.?)?\\s*[xX*\\s-]*\\d{3,4}\\s*(?:debited|spent|paid|received|charged|credited|sent|withdrawn|transfer|transferred|deducted|has been|is)?".toRegex(), "")
+        payeeBody = payeeBody.replace("(?:a/c|\\bac\\b)\\.?\\s*(?:no\\.?)?\\s*[xX*\\s-]*\\d{3,14}\\s*(?:debited|spent|paid|received|charged|credited|sent|withdrawn|transfer|transferred|deducted|has been|is)?".toRegex(), "")
         payeeBody = payeeBody.replace("(?:debited|credited|spent|paid|received|sent|withdrawn)\\s+(?:by|for|of)?\\s*(?:rs\\.?\\s*)?\\d+(?:\\.\\d+)?".toRegex(), "")
         // The "by <amount>" left once "A/C x5300 debited" is scrubbed above (SBI's "debited by 110.0 … trf to
         // <payee>"): its "by" would otherwise be read as the payee's preposition, giving "Trf To <payee>".
@@ -1227,12 +1236,12 @@ object SmsParser {
 
         // Multi-account format: "XXXXXX1234 INR 2204.092Cr, XXXXXXX5678 INR 100Cr"
         val multiAccPattern = Pattern.compile(
-            "[xX*]{2,}(\\d{3,4})\\s+(?:inr|rs\\.?|₹)\\s*([0-9,]+(?:\\.[0-9]{1,3})?)",
+            "[xX*]{2,}(\\d{3,14})\\s+(?:inr|rs\\.?|₹)\\s*([0-9,]+(?:\\.[0-9]{1,3})?)",
             Pattern.CASE_INSENSITIVE
         )
         val multiMatcher = multiAccPattern.matcher(cleanBody)
         while (multiMatcher.find()) {
-            val ref = multiMatcher.group(1) ?: continue
+            val ref = multiMatcher.group(1)?.takeLast(4) ?: continue
             val bal = multiMatcher.group(2)?.replace(",", "")?.toDoubleOrNull() ?: continue
             allPairs.add(ref to bal)
         }
@@ -1262,7 +1271,7 @@ object SmsParser {
                 Pattern.CASE_INSENSITIVE
             )
             val refMatcher = refPattern.matcher(cleanBody)
-            val accountRef = if (refMatcher.find()) refMatcher.group(1)?.replace("[^0-9]".toRegex(), "") else null
+            val accountRef = if (refMatcher.find()) refMatcher.group(1)?.replace("[^0-9]".toRegex(), "") else extractAccountRef(lowerBody)
             if (accountRef == null) return null
             allPairs.add(accountRef to balance)
         }
